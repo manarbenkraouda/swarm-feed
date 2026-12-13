@@ -54,7 +54,7 @@ impl Document {
     }
 }
 
-/// Restrict routine feed retention as the active board grows. Only Jev
+/// Restrict routine feed retention as the active board grows. Only Luna
 /// supplies relevance. Pushes additionally require a majority probability.
 pub fn threshold(n: usize) -> f64 {
     0.15 + 0.35 * (n.saturating_sub(15).min(85) as f64 / 85.)

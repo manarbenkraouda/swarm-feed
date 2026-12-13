@@ -375,7 +375,12 @@ fn errors_are_durable_redacted_and_urgent_bypasses_the_provider() {
     s.admin(Admin::Retry).unwrap();
     drain(&mut s);
     assert_eq!(peek(&mut s, 2).as_array().unwrap().len(), 3);
-    for mode in ["wrong_jev", "wrong_embed", "partial", "malformed"] {
+    for mode in [
+        "decision_alias:typesafe/jev-1.14-20261014",
+        "wrong_embed",
+        "partial",
+        "malformed",
+    ] {
         mock.mode(mode);
         let p = send(&mut s, 1, mode);
         assert!(s.step().is_err());
@@ -526,6 +531,228 @@ fn openai_to_qwen_restart_separates_vectors_and_requires_graph_refresh() {
     let decision = why(&mut store, 2, post);
     assert_eq!(decision["evidence"]["dependency_distance"], 2);
     assert_eq!(decision["embedding_model"], DEFAULT_EMBED);
-    assert_eq!(decision["decision_model"], "typesafe/jev-1.14");
+    assert_eq!(decision["decision_model"], "openai/gpt-6-luna-decisions");
+    mock.verify();
+}
+
+#[test]
+fn luna_contract_profiles_and_qwen_are_isolated() {
+    for safety in [false, true] {
+        let mock = Mock::new();
+        mock.script
+            .expect_safety_retention
+            .store(safety, Ordering::Relaxed);
+        let mut s = setup(&mock, Path::new(":memory:"), &[]);
+        let route = if safety {
+            s.configure(
+                Some(Arc::new(
+                    Engine::mock(mock.addr, DEFAULT_EMBED, 100)
+                        .unwrap()
+                        .with_luna_safety_retention(),
+                )),
+                &[],
+            )
+            .unwrap();
+            json!({"only":["openai"],"data_collection":"deny"})
+        } else {
+            json!({"zdr":true})
+        };
+        snapshot(&mut s, 2, "account recovery");
+        let p = send(&mut s, 1, "reset link");
+        drain(&mut s);
+        let decision = why(&mut s, 2, p);
+        assert_eq!(decision["decision_model"], "openai/gpt-6-luna-decisions");
+        assert_eq!(
+            decision["evidence"]["decision_response_model"],
+            "openai/gpt-6-luna-decisions-20261006"
+        );
+        assert_eq!(decision["evidence"]["decision_provider"], route);
+        let calls = mock.script.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "/api/v1/embeddings");
+        assert_eq!(calls[0].1["model"], "qwen/qwen3-embedding-8b");
+        assert_eq!(
+            calls[0].1["provider"],
+            json!({"zdr":true,"max_price":{"prompt":"0.01"}})
+        );
+        assert_eq!(calls[1].0, "/api/alpha/decisions");
+        let request = &calls[1].1;
+        assert_eq!(request["model"], "openai/gpt-6-luna-decisions");
+        assert_eq!(request["provider"], route);
+        assert_eq!(request["questions"]["pair_0"]["type"], "noul");
+        assert_eq!(
+            request["state"]["pair_0"]["context"]["goal"],
+            "account recovery"
+        );
+        assert_eq!(request["state"]["pair_0"]["post"], "reset link");
+        mock.verify();
+    }
+}
+
+#[test]
+fn rejects_unrelated_or_unverified_luna_responses_and_redacts_404() {
+    let mock = Mock::new();
+    let mut s = setup(&mock, Path::new(":memory:"), &[]);
+    mock.mode("data_policy");
+    let p = send(&mut s, 1, "pending");
+    assert!(s.step().is_err());
+    let status = s.admin(Admin::Status).unwrap();
+    let err = status["inference"]["last_failure"].as_str().unwrap();
+    assert!(err.contains("404") && err.contains("data policy") && err.contains("ZDR"));
+    assert!(!status.to_string().contains("private-sentinel"));
+    for mode in [
+        "ordinary_404",
+        "decision_alias:openai/gpt-6-luna",
+        "decision_alias:openai/gpt-6-luna-decisions-20261007",
+        "decision_alias:typesafe/jev-1.14",
+        "refused",
+        "bad_probability",
+        "malformed",
+        "partial",
+    ] {
+        mock.mode(mode);
+        s.admin(Admin::Retry).unwrap();
+        let err = s.step().unwrap_err().to_string();
+        if mode == "ordinary_404" {
+            assert_eq!(err, "OpenRouter HTTP 404");
+        }
+        assert!(peek(&mut s, 2).as_array().unwrap().is_empty());
+        assert!(s.action(2, Action::Explain { post: p }).is_err());
+    }
+    mock.mode("decision_alias:openai/gpt-6-luna-decisions");
+    s.admin(Admin::Retry).unwrap();
+    drain(&mut s);
+    assert_eq!(
+        why(&mut s, 2, p)["evidence"]["decision_response_model"],
+        "openai/gpt-6-luna-decisions"
+    );
+    assert_eq!(mock.count("embeddings"), 1);
+    mock.verify();
+}
+
+#[test]
+fn jev_upgrade_clears_active_and_paused_scores_and_reuses_qwen() {
+    let mock = Mock::new();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("migration.db");
+    let roots = [format!("1={}/fixtures/impact", env!("CARGO_MANIFEST_DIR"))];
+    let db = Mutex::new(setup(&mock, &path, &roots));
+    assert_eq!(refresh(&db)["encoded"], 4);
+    let mut store = db.into_inner().unwrap();
+    let paused = store
+        .admin(Admin::Agent {
+            board: 1,
+            name: "paused".into(),
+            role: "".into(),
+        })
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    for a in [2, paused] {
+        snapshot(&mut store, a, "paint");
+    }
+    let routine = send(&mut store, 1, "seal");
+    let urgent = send(&mut store, 1, "@owner @paused attention");
+    let read = send(&mut store, 1, "prior message");
+    drain(&mut store);
+    store
+        .action(
+            2,
+            Action::Ack {
+                post: read,
+                version: 1,
+            },
+        )
+        .unwrap();
+    store.admin(Admin::Pause { agent: paused }).unwrap();
+    // Seed the actual previous policy identity and stale rows, including a
+    // partially staged backfill and a permanently blocked per-post job.
+    store.db.execute_batch("UPDATE policy SET version='typesafe/jev-1.14:mock:qwen/qwen3-embedding-8b:descriptor-v1:policy-v1';
+        UPDATE decisions SET probability=0.123,evidence='{}';
+        UPDATE deliveries SET score=0.123;
+        INSERT INTO candidates SELECT agent,post,version,priority,score FROM deliveries;
+        INSERT INTO jobs(board,post,attempts,failure) VALUES(1,1,3,'old failure');").unwrap();
+    let before = mock.count("embeddings");
+    let graph: Vec<u8> = store
+        .db
+        .query_row("SELECT snapshot FROM project_graph", [], |r| r.get(0))
+        .unwrap();
+    let prior_ids = rows(
+        &store.db,
+        "SELECT id FROM deliveries WHERE priority>0 ORDER BY id",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap();
+    assert_eq!(prior_ids.len(), 2);
+    drop(store);
+    let mut s = Store::open(&path).unwrap();
+    s.configure(Some(mock.engine()), &[]).unwrap();
+    assert_eq!(
+        count(&s.db, "SELECT count(*) FROM decisions", []).unwrap(),
+        0
+    );
+    assert_eq!(
+        count(&s.db, "SELECT count(*) FROM candidates", []).unwrap(),
+        0
+    );
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM deliveries WHERE priority=0 OR score!=1.0",
+            []
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM jobs WHERE agent=? OR attempts>0",
+            [paused]
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        rows(&s.db, "SELECT id FROM deliveries ORDER BY id", [], |r| r
+            .get::<_, i64>(0))
+        .unwrap(),
+        prior_ids
+    );
+    assert_eq!(peek(&mut s, 2)[0]["id"], urgent);
+    assert!(s.action(2, Action::Explain { post: routine }).is_err());
+    drain(&mut s);
+    assert_eq!(
+        why(&mut s, 2, routine)["evidence"]["dependency_distance"],
+        2
+    );
+    assert_eq!(peek(&mut s, 2).as_array().unwrap().len(), 2);
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM decisions WHERE agent=?",
+            [paused]
+        )
+        .unwrap(),
+        0
+    );
+    s.admin(Admin::Resume { agent: paused }).unwrap();
+    assert_eq!(peek(&mut s, paused).as_array().unwrap().len(), 1);
+    drain(&mut s);
+    assert_eq!(why(&mut s, paused, routine)["probability"], 0.96);
+    assert_eq!(
+        why(&mut s, paused, routine)["decision_model"],
+        "openai/gpt-6-luna-decisions"
+    );
+    assert_eq!(
+        s.db.query_row("SELECT snapshot FROM project_graph", [], |r| r
+            .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        graph
+    );
+    assert_eq!(mock.count("embeddings"), before);
+    s.configure(Some(mock.engine()), &[]).unwrap();
+    assert!(!s.step().unwrap());
     mock.verify();
 }

@@ -204,6 +204,7 @@ fn console(status: &Value, selected: Option<i64>, d: &Value, current: i64) -> Re
           aside{
             small{"INFERENCE"}
             p{strong{(text(&status["inference"]["mode"]))} br; (text(&status["inference"]["decision_model"])) br; (text(&status["inference"]["embedding_model"]))}
+            p{@if status["inference"]["allow_luna_safety_retention"]==true {"Luna · OpenAI Safety Retention allowed"} @else {"Luna · ZDR requested"}}
             p{(status["inference"]["requests"]) " / " (status["inference"]["request_limit"]) " requests"}
             @if let Some(error)=status["inference"]["last_failure"].as_str(){p.warn{(error)}(operation("retry",&Value::Null,"Retry scoring",id))}
             small{"PROJECTS"}

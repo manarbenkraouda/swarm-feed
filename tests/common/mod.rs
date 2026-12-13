@@ -12,16 +12,17 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use swarmboard::{
-    provider::{BATCH, DEFAULT_EMBED, Engine, JEV},
+    provider::{BATCH, DEFAULT_EMBED, Engine},
     store::Store,
 };
 use tokio::sync::oneshot;
 #[derive(Default)]
 pub struct Script {
+    pub expect_safety_retention: AtomicBool,
     pub calls: Mutex<Vec<(String, Value)>>,
     pub fail: AtomicUsize,
     pub mode: Mutex<String>,
@@ -179,10 +180,16 @@ async fn handler(
     let Some(q) = v["questions"].as_object() else {
         return reject();
     };
-    if v.as_object().unwrap().len() != 3
+    let expected_provider = if s.expect_safety_retention.load(Ordering::Relaxed) {
+        json!({"only":["openai"],"data_collection":"deny"})
+    } else {
+        json!({"zdr":true})
+    };
+    if v.as_object().unwrap().len() != 4
+        || v["provider"] != expected_provider
         || q.is_empty()
         || q.len() > BATCH
-        || v["model"] != JEV
+        || v["model"] != "openai/gpt-6-luna-decisions"
         || v["state"].as_object().map(|m| m.len()) != Some(q.len())
     {
         return reject();
@@ -221,8 +228,11 @@ async fn handler(
             0.78
         };
         answers[name] = json!({"type":"noul","noul":score});
-        if mode == "malformed" {
-            answers[name] = json!({"type":"choice","choice":"yes"});
+        match mode.as_str() {
+            "malformed" => answers[name] = json!({"type":"choice","choice":"yes"}),
+            "refused" => answers[name] = json!({"type":"refusal"}),
+            "bad_probability" => answers[name] = json!({"type":"noul","noul":1.1}),
+            _ => {}
         }
     }
     let barrier = s.barrier.lock().unwrap().take();
@@ -242,11 +252,20 @@ async fn handler(
     if mode == "partial" {
         answers = json!({});
     }
-    let model = if mode == "wrong_jev" {
-        "typesafe/jev-router"
-    } else {
-        "typesafe/jev-1.14-20261014"
-    };
+    if mode == "data_policy" || mode == "ordinary_404" {
+        let message = if mode == "data_policy" {
+            "No endpoints found matching your data policy. private-sentinel"
+        } else {
+            "Unknown endpoint private-sentinel"
+        };
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":{"code":404,"message":message}})),
+        );
+    }
+    let model = mode
+        .strip_prefix("decision_alias:")
+        .unwrap_or("openai/gpt-6-luna-decisions-20261006");
     (
         StatusCode::OK,
         Json(

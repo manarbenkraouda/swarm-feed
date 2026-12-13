@@ -13,7 +13,24 @@ use std::{
     },
     time::Duration,
 };
-pub const JEV: &str = "typesafe/jev-1.14";
+pub const LUNA: &str = "openai/gpt-6-luna-decisions";
+const LUNA_SNAPSHOT: &str = "openai/gpt-6-luna-decisions-20261006";
+const DECISIONS_PATH: &str = "/api/alpha/decisions";
+
+// Inspect only a bounded error envelope. Never propagate the provider's text.
+fn data_policy_error(response: impl Read) -> bool {
+    let mut body = Vec::new();
+    if response.take(16385).read_to_end(&mut body).is_err() || body.len() > 16384 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    value["error"]["message"].as_str().is_some_and(|message| {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("data policy") || lower.contains("data retention policy")
+    })
+}
 pub const DEFAULT_EMBED: &str = "qwen/qwen3-embedding-8b";
 const OPENAI_SMALL: &str = "openai/text-embedding-3-small";
 const QWEN_WIDTH: usize = 4096;
@@ -33,6 +50,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Result<f64> {
 pub struct Engine {
     base: String,
     key: String,
+    allow_luna_safety_retention: bool,
     client: OnceLock<Client>,
     pub embedding: String,
     pub cache_id: String,
@@ -78,6 +96,22 @@ fn credential(file: Option<&Path>) -> Result<String> {
     Ok(key.into())
 }
 impl Engine {
+    /// An explicit startup choice. A failed request never toggles the policy.
+    #[must_use]
+    pub fn with_luna_safety_retention(mut self) -> Self {
+        self.allow_luna_safety_retention = true;
+        self.id = format!("{LUNA}:{}:policy-v1:openai-safety", self.cache_id);
+        self
+    }
+
+    pub(crate) fn decision_provider(&self) -> Value {
+        if self.allow_luna_safety_retention {
+            json!({"only":["openai"],"data_collection":"deny"})
+        } else {
+            json!({"zdr":true})
+        }
+    }
+
     // OpenRouter's embeddings schema expresses max_price in decimal strings
     // denominated in USD per million prompt tokens.
     fn embedding_provider(&self) -> Option<Value> {
@@ -137,9 +171,10 @@ impl Engine {
         Ok(Self {
             base,
             key,
+            allow_luna_safety_retention: false,
             client: OnceLock::new(),
             embedding: embedding.into(),
-            id: format!("{JEV}:{cache_id}:policy-v1"),
+            id: format!("{LUNA}:{cache_id}:policy-v1"),
             cache_id,
             mock,
             limit,
@@ -154,7 +189,9 @@ impl Engine {
         let usage = self.usage_samples.load(Ordering::Relaxed);
         json!({
             "mode":if self.mock{"mock"}else{"openrouter"},
-            "decision_model":JEV,
+            "decision_model":LUNA,
+            "decision_provider":self.decision_provider(),
+            "allow_luna_safety_retention":self.allow_luna_safety_retention,
             "embedding_model":self.embedding,
             "embedding_provider":self.embedding_provider(),
             "request_limit":self.limit,
@@ -186,6 +223,19 @@ impl Engine {
             .json(&payload)
             .send()
             .map_err(|_| anyhow::anyhow!("OpenRouter transport failure"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND && path == DECISIONS_PATH {
+            if data_policy_error(response) {
+                if self.allow_luna_safety_retention {
+                    bail!(
+                        "OpenRouter HTTP 404. No OpenAI Luna Decisions endpoint matches the data policy. Check route eligibility before retrying."
+                    )
+                }
+                bail!(
+                    "OpenRouter HTTP 404. No Luna Decisions endpoint matches the data policy. ZDR is required. Check route eligibility before retrying."
+                )
+            }
+            bail!("OpenRouter HTTP 404")
+        }
         if !response.status().is_success() {
             bail!("OpenRouter HTTP {}", response.status().as_u16())
         }
@@ -258,6 +308,10 @@ impl Engine {
         Ok(output)
     }
     pub fn decide(&self, cases: &[Value]) -> Result<Vec<f64>> {
+        self.decide_with_model(cases).map(|(_, scores)| scores)
+    }
+
+    pub(crate) fn decide_with_model(&self, cases: &[Value]) -> Result<(String, Vec<f64>)> {
         ensure!(
             !cases.is_empty() && cases.len() <= BATCH,
             "decision batch limit"
@@ -272,15 +326,12 @@ impl Engine {
         self.questions
             .fetch_add(cases.len() as u64, Ordering::Relaxed);
         let v = self.post(
-            "/api/alpha/decisions",
-            json!({"model":JEV,"state":state,"questions":questions}),
+            DECISIONS_PATH,
+            json!({"model":LUNA,"provider":self.decision_provider(),"state":state,"questions":questions}),
         )?;
         let model = v["model"].as_str().context("missing decision model")?;
         ensure!(
-            model == JEV
-                || model
-                    .strip_prefix("typesafe/jev-1.14-")
-                    .is_some_and(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_digit())),
+            matches!(model, LUNA | LUNA_SNAPSHOT),
             "unexpected decision model"
         );
         ensure!(
@@ -289,7 +340,7 @@ impl Engine {
                 .is_some_and(|m| m.len() == cases.len()),
             "partial decision response"
         );
-        (0..cases.len())
+        let probabilities = (0..cases.len())
             .map(|i| {
                 let a = &v["answers"][format!("pair_{i}")];
                 ensure!(
@@ -301,6 +352,7 @@ impl Engine {
                     .filter(|x| (0.0..=1.0).contains(x))
                     .context("invalid noul")
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((model.to_owned(), probabilities))
     }
 }

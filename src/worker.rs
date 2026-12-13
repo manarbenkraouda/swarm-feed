@@ -161,8 +161,10 @@ impl Batch {
             let evidence = json!({"semantic_cosine":semantic,"file_cosine":code,"dependency_distance":distance,"impacted_files":impact.len(),"context_anchors":anchors.len(),"context_expires":a.expires,"confidence":a.context["confidence"],"freshness":a.context["remaining_ttl_fraction"],"feed_threshold":threshold(self.n),"notification_threshold":0.5});
             cases.push(json!({"post":clip(&d.body,2048),"context":a.context,"evidence":evidence}));
         }
-        let probabilities = engine.decide(&cases)?;
-        for ((&(i, j), score), case) in self.pairs.iter().zip(probabilities).zip(cases) {
+        let (response_model, probabilities) = engine.decide_with_model(&cases)?;
+        for ((&(i, j), score), mut case) in self.pairs.iter().zip(probabilities).zip(cases) {
+            case["evidence"]["decision_response_model"] = json!(response_model);
+            case["evidence"]["decision_provider"] = engine.decision_provider();
             self.scores.insert(
                 (self.profiles[i].0.id, self.docs[j].id),
                 (score, case["evidence"].clone()),

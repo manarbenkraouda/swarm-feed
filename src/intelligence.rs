@@ -1,7 +1,7 @@
 use crate::{
     graph::{self, Graph},
     model::*,
-    provider::{Engine, JEV},
+    provider::{Engine, LUNA},
     store::*,
 };
 use anyhow::{Context, Result, ensure};
@@ -114,7 +114,19 @@ impl Store {
         )?;
         if count(&tx, "SELECT count(*) FROM policy WHERE version=?", [policy])? == 0 {
             tx.execute("INSERT OR REPLACE INTO policy VALUES(1,?)", [policy])?;
-            tx.execute("DELETE FROM decisions", [])?;
+            // Replace old policy work atomically, including paused recipients.
+            // Urgent rows retain their IDs and revert to the deterministic score
+            // used on publish. Only active recipients start a new backfill now.
+            tx.execute_batch(
+                "DELETE FROM decisions;
+                 DELETE FROM jobs WHERE board IN (SELECT id FROM boards WHERE arm='c');
+                 DELETE FROM candidates WHERE agent IN
+                    (SELECT a.id FROM agents a JOIN boards b ON b.id=a.board WHERE b.arm='c');
+                 DELETE FROM deliveries WHERE priority=0 AND agent IN
+                    (SELECT a.id FROM agents a JOIN boards b ON b.id=a.board WHERE b.arm='c');
+                 UPDATE deliveries SET score=1.0 WHERE priority>0 AND agent IN
+                    (SELECT a.id FROM agents a JOIN boards b ON b.id=a.board WHERE b.arm='c');",
+            )?;
             rescore(&tx, None)?;
         }
         tx.commit()?;
@@ -309,7 +321,7 @@ pub fn explain(db: &Connection, a: i64, post: i64, ai: &Intelligence) -> Result<
     let engine = ai.engine.as_ref().context("requires OpenRouter")?;
     let (data,prob,chosen,version,priority):(String,f64,bool,i64,Option<i64>)=db.query_row("SELECT x.evidence,x.probability,x.selected,x.version,d.priority FROM decisions x LEFT JOIN deliveries d ON d.agent=x.agent AND d.post=x.post WHERE x.agent=? AND x.post=?",params![a,post],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).context("no current decision for this agent")?;
     Ok(
-        json!({"evidence":serde_json::from_str::<Value>(&data)?,"probability":prob,"selected_by_filter":chosen,"version":version,"unread":priority.is_some(),"decision_model":JEV,"embedding_model":engine.embedding,"mock":engine.mock,"routine_eligible_now":priority==Some(0) && eligible(db,a,post)?}),
+        json!({"evidence":serde_json::from_str::<Value>(&data)?,"probability":prob,"selected_by_filter":chosen,"version":version,"unread":priority.is_some(),"decision_model":LUNA,"embedding_model":engine.embedding,"mock":engine.mock,"routine_eligible_now":priority==Some(0) && eligible(db,a,post)?}),
     )
 }
 pub fn eligible(db: &Connection, a: i64, post: i64) -> Result<bool> {

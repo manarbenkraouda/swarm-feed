@@ -59,8 +59,12 @@ enum Command {
         openrouter_key_file: Option<PathBuf>,
         #[arg(long,env="OPENROUTER_EMBEDDING_MODEL",default_value=swarmboard::provider::DEFAULT_EMBED)]
         embedding_model: String,
-        #[arg(long,env="OPENROUTER_DECISION_MODEL",default_value=swarmboard::provider::JEV)]
+        /// Only openai/gpt-6-luna-decisions is supported. Remove old Jev overrides.
+        #[arg(long,env="OPENROUTER_DECISION_MODEL",default_value=swarmboard::provider::LUNA)]
         decision_model: String,
+        /// Allow OpenAI Safety Retention for Luna only. Embedding routing stays unchanged.
+        #[arg(long)]
+        allow_luna_safety_retention: bool,
         #[arg(long, default_value_t = 2000)]
         request_limit: u64,
         /// Allow refresh for PROJECT_ID=/absolute/repository. Repeat for other projects.
@@ -224,13 +228,17 @@ async fn main() -> Result<()> {
             openrouter_key_file,
             embedding_model,
             decision_model,
+            allow_luna_safety_retention,
             request_limit,
             repo,
             mock_openrouter,
         } => {
             use swarmboard::provider::*;
-            ensure!(decision_model == JEV, "only typesafe/jev-1.14 is supported");
-            let engine = if let Some(addr) = mock_openrouter {
+            ensure!(
+                decision_model == LUNA,
+                "Only {LUNA} is supported. Remove or update --decision-model or OPENROUTER_DECISION_MODEL."
+            );
+            let mut engine = if let Some(addr) = mock_openrouter {
                 Engine::mock(addr, &embedding_model, request_limit)?
             } else {
                 Engine::production(
@@ -239,6 +247,9 @@ async fn main() -> Result<()> {
                     request_limit,
                 )?
             };
+            if allow_luna_safety_retention {
+                engine = engine.with_luna_safety_retention();
+            }
             ensure!(cli.db.is_file(), "run swarmboard init first");
             let mut store = Store::open(&cli.db)?;
             store.configure(Some(std::sync::Arc::new(engine)), &repo)?;

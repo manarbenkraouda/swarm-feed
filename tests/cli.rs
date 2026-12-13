@@ -75,7 +75,12 @@ fn cli_embedding_default_and_operator_override_precedence() {
         let status = run(path, &url, "admin.key", &["admin", "status"]);
         let inference = &status["inference"];
         assert_eq!(inference["mode"], "mock");
-        assert_eq!(inference["decision_model"], "typesafe/jev-1.14");
+        assert_eq!(inference["decision_model"], "openai/gpt-6-luna-decisions");
+        assert_eq!(
+            inference["decision_provider"],
+            serde_json::json!({"zdr":true})
+        );
+        assert_eq!(inference["allow_luna_safety_retention"], false);
         assert_eq!(inference["embedding_model"], expected);
         assert_eq!(
             inference["embedding_provider"].is_object(),
@@ -218,4 +223,60 @@ fn benchmark_uses_only_the_explicit_loopback_mock() {
     assert_eq!(rows[5]["pairs"], 1524);
     assert!(mock.count("decisions") > 0);
     mock.verify();
+}
+
+#[test]
+fn cli_luna_requires_exact_model_and_explicit_retention_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // Reject invalid configuration before opening a database or loading a key.
+    for (env, args) in [
+        ("typesafe/jev-1.14", &[][..]),
+        (
+            "openai/gpt-6-luna-decisions",
+            &["--decision-model", "openai/gpt-6-luna"][..],
+        ),
+    ] {
+        let out = command(path)
+            .env("OPENROUTER_DECISION_MODEL", env)
+            .args(["serve", "--mock-openrouter", "127.0.0.1:1"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("OPENROUTER_DECISION_MODEL")
+                && err.contains("openai/gpt-6-luna-decisions")
+        );
+    }
+    assert!(command(path).arg("init").output().unwrap().status.success());
+    {
+        let (_d, url) = start_with(
+            path,
+            None,
+            &[
+                "--allow-luna-safety-retention",
+                "--decision-model",
+                "openai/gpt-6-luna-decisions",
+            ],
+        );
+        let status = run(path, &url, "admin.key", &["admin", "status"]);
+        let inference = &status["inference"];
+        assert_eq!(inference["allow_luna_safety_retention"], true);
+        assert_eq!(
+            inference["decision_provider"],
+            serde_json::json!({"only":["openai"],"data_collection":"deny"})
+        );
+        assert_eq!(
+            inference["embedding_provider"],
+            serde_json::json!({"zdr":true,"max_price":{"prompt":"0.01"}})
+        );
+    }
+    let (_d, url) = start(path);
+    let status = run(path, &url, "admin.key", &["admin", "status"]);
+    assert_eq!(
+        status["inference"]["decision_provider"],
+        serde_json::json!({"zdr":true})
+    );
 }
