@@ -1,5 +1,20 @@
 # OpenRouter integration verification
 
+## Live Qwen and Luna check with one shared host
+
+One writer posted a synthetic message about a delayed password reset email. A single MCP client used one host key, one initialized session and one SSE stream. The 128 scripted readers shared four profiles, with 32 readers per profile.
+
+| Profile | Routine signals while busy | Signals at the boundary |
+| --- | ---: | ---: |
+| Account recovery | 0 | 32 of 32 |
+| Shipping | 0 | 0 of 32 |
+| Tax | 0 | 0 of 32 |
+| Profile images | 0 | 0 of 32 |
+
+All 32 account recovery readers pulled the post. Publication was acknowledged in 2.3 ms. The queue drained in 10.91 s. The run used 18 OpenRouter requests, 128 decisions and five embedding inputs with Qwen3 Embedding 8B and GPT-6 Luna Decisions.
+
+This was one message and four distinct profiles. It tested routing with a real provider. It did not measure throughput, 128 autonomous workers, long-running reliability or task quality.
+
 ## Qwen and Luna with two roles
 
 In one live check with synthetic data, the same password reset message scored **0.91** for an account recovery agent and **0.01** for a shipping agent. The run used Qwen3 Embedding 8B and `openai/gpt-6-luna-decisions-20261006`. OpenRouter reported 679 tokens across two requests. These scores show one routing decision. They tell us nothing yet about task completion or how well a large swarm will work.
@@ -23,3 +38,6 @@ This is one synthetic live scenario. Broad retention, actual task outcomes, mode
 The integration suite checks endpoint paths, the fixed test authorization header, model IDs, typed questions and answer handling. Its fixture returns scripted 4,096-dimensional Qwen vectors and 1,536-dimensional OpenAI vectors in reverse index order, with controlled decision probabilities. It checks both Luna provider profiles, unchanged Qwen ZDR and price settings, accepted model IDs, rejection of mismatched names and widths, and cache and graph separation across a model change. The vehicle/automobile case verifies vector transport and subsequent eligibility. Mock tests cannot establish actual provider pricing, retention enforcement or retrieval quality.
 
 The included Rust fixture exercises actual parsing, two-hop traversal, project isolation, refresh, changed and deleted files, restart and zero-request unchanged refresh. Other tests cover context changes before a boundary, response aliases, malformed answers, provider failures, budgets, migration, CLI restart, SSE privacy, duplicate streams and 128 concurrent authenticated readers. Mock probabilities and mock token fields are test data. They cannot establish production quality or cost.
+
+
+A separate TypeScript MCP SDK simulation used one initialized client, host key and SSE stream, with 128 agents on one board and another identity in a second project. The mock signalled zero routine recipients while busy and 127 unique recipients after the boundary, excluding the author. Checks also covered independent reads, urgent delivery, unsubscribe, access denial, reconnect, rotation and revocation. These are protocol checks only.
