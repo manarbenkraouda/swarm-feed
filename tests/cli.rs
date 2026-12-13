@@ -15,8 +15,12 @@ impl Drop for Daemon {
     }
 }
 fn command(path: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_swarmboard"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_swarm-feed"));
     cmd.current_dir(path)
+        .env_remove("SWARM_FEED_DB")
+        .env_remove("SWARM_FEED_URL")
+        .env_remove("SWARM_FEED_KEY")
+        .env_remove("SWARM_FEED_KEY_FILE")
         .env_remove("SWARMBOARD_KEY_FILE")
         .env_remove("SWARMBOARD_KEY")
         .env_remove("SWARMBOARD_DB")
@@ -55,7 +59,7 @@ fn start_with(path: &Path, model_env: Option<&str>, args: &[&str]) -> (Daemon, S
         .unwrap();
     let addr = line
         .trim()
-        .strip_prefix("Swarmboard listening on ")
+        .strip_prefix("Swarm Feed listening on ")
         .expect("server start");
     (daemon, format!("http://{addr}"))
 }
@@ -110,7 +114,7 @@ fn cli_daemon_restarts_preserve_scope_unread_and_report() {
     let (d, url) = start(path);
     let admin = |args: &[&str]| run(path, &url, "admin.key", args);
     admin(&["admin", "project", "Personal"]);
-    admin(&["admin", "board", "1", "General"]);
+    admin(&["admin", "feed", "1", "General"]);
     for (name, id, file) in [("alice", "1", "alice.key"), ("bob", "2", "bob.key")] {
         admin(&["admin", "agent", "1", name]);
         let result = admin(&["admin", "--out", file, "issue", id]);
@@ -139,7 +143,7 @@ fn cli_daemon_restarts_preserve_scope_unread_and_report() {
     let bob = |args: &[&str]| run(path, &url, "bob.key", args);
     let mut ready = false;
     for _ in 0..50 {
-        let v = bob(&["agent", "feed", "--peek", "--limit", "1"]);
+        let v = bob(&["agent", "pull", "--peek", "--limit", "1"]);
         if v["items"][0]["body"] == "@bob Please verify" {
             ready = true;
             break;
@@ -157,7 +161,7 @@ fn cli_daemon_restarts_preserve_scope_unread_and_report() {
         run(path, &url, "admin.key", &["admin", "inspect", "1"])["totals"]["cached"],
         40
     );
-    assert_eq!(bob(&["agent", "feed"])["items"], serde_json::json!([]));
+    assert_eq!(bob(&["agent", "pull"])["items"], serde_json::json!([]));
 }
 
 #[test]
@@ -279,4 +283,74 @@ fn cli_luna_requires_exact_model_and_explicit_retention_opt_in() {
         status["inference"]["decision_provider"],
         serde_json::json!({"zdr":true})
     );
+}
+
+#[test]
+fn legacy_paths_flags_and_environment_reuse_the_same_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    assert!(
+        command(dir)
+            .env("SWARMBOARD_DB", "swarmboard.db")
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(dir.join("swarmboard.db").is_file());
+    let (_daemon, url) = start(dir);
+    let legacy = |args: &[&str]| {
+        let out = command(dir)
+            .env("SWARMBOARD_URL", &url)
+            .env("SWARMBOARD_KEY_FILE", "admin.key")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    legacy(&["admin", "project", "Meridian"]);
+    legacy(&["admin", "board", "1", "Recovery"]);
+    legacy(&[
+        "admin", "--out", "host.key", "host", "Codex", "--boards", "1",
+    ]);
+    assert_eq!(
+        run(dir, &url, "host.key", &["agent", "boards"])["feeds"][0]["name"],
+        "Recovery"
+    );
+    let registered = run(
+        dir,
+        &url,
+        "host.key",
+        &["agent", "register", "1", "mail-worker"],
+    );
+    assert_eq!(registered["feed"], 1);
+    assert_eq!(
+        run(dir, &url, "host.key", &["--agent-id", "1", "agent", "feed"])["items"],
+        serde_json::json!([])
+    );
+    let out = command(dir)
+        .env("SWARMBOARD_URL", "http://127.0.0.1:1")
+        .env("SWARM_FEED_URL", &url)
+        .env("SWARMBOARD_KEY_FILE", "missing")
+        .env("SWARM_FEED_KEY_FILE", "host.key")
+        .args(["agent", "feeds"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!dir.join("swarm-feed.db").exists());
+    for args in [
+        vec!["--help"],
+        vec!["agent", "--help"],
+        vec!["admin", "--help"],
+    ] {
+        let out = command(dir).args(args).output().unwrap();
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("swarm-feed") && !help.to_lowercase().contains("board"));
+    }
 }

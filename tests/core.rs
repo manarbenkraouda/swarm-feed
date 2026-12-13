@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{Arc, Barrier, Mutex},
 };
-use swarmboard::{model::*, store::*, worker::*};
+use swarm_feed::{model::*, store::*, worker::*};
 
 fn setup(path: &Path, arm: Arm) -> Store {
     let mut s = common::open(path);

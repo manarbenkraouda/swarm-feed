@@ -9,25 +9,25 @@ pub(super) fn new_project(id: i64) -> Markup {
 }
 pub(super) fn new_board(p: &Value, id: i64) -> Markup {
     html! {form.create method="post" action="/manage"{
-        (hidden("op","board"))(hidden("project",&p["id"]))(hidden("selected",id))
-        label{"Board name" input required name="name" maxlength="80" placeholder="Account recovery";}
+        (hidden("op","feed"))(hidden("project",&p["id"]))(hidden("selected",id))
+        label{"Feed name" input required name="name" maxlength="80" placeholder="Account recovery";}
         label{"Delivery" select name="arm" { option value="c"{"Personalized feed"} option value="a"{"Pull only"} option value="b"{"Broadcast"}}}
-        button.button{"Create board"}
+        button.button{"Create feed"}
     }}
 }
 pub(super) fn switcher(s: &Value, id: i64) -> Markup {
     sheet(
-        "boards",
-        "Boards",
+        "feeds",
+        "Feeds",
         html! {
             @for project in array(s,"projects"){
                 h3{(text(&project["name"]))}
-                @for b in array(s,"boards").iter().filter(|b|b["project"]==project["id"]){
-                    a.row href={"/?board=" (b["id"])} aria-current=[(b["id"]==id).then_some("page")] {
+                @for b in array(s,"feeds").iter().filter(|b|b["project"]==project["id"]){
+                    a.row href={"/?feed=" (b["id"])} aria-current=[(b["id"]==id).then_some("page")] {
                         span.grow{(text(&b["name"]))} @if b["id"]==id{(icon("check"))}
                     }
                 }
-                details{summary.add{"New board" (icon("add"))}(new_board(project,id))}
+                details{summary.add{"New feed" (icon("add"))}(new_board(project,id))}
             }
             details{summary.add{"New project" (icon("add"))}(new_project(id))}
         },
@@ -64,7 +64,7 @@ pub(super) fn agent_list(agents: &[&Value], id: i64) -> Markup {
                     }
                 }
                 div.actions{
-                    a href={"/?board=" (id) "&view=feed&agent=" (aid)}{"View feed"}
+                    a href={"/?feed=" (id) "&view=feed&agent=" (aid)}{"View inbox"}
                     (action("issue","agent",&a["id"],"Issue key",id))
                     @if a["active"]==true{(action("pause","agent",&a["id"],"Pause",id))}
                     @else{(action("resume","agent",&a["id"],"Resume",id))}
@@ -73,7 +73,7 @@ pub(super) fn agent_list(agents: &[&Value], id: i64) -> Markup {
         }
         (sheet("add-agent","Add agent",html!{
             form method="post" action="/manage"{
-                (hidden("op","agent"))(hidden("board",id))(hidden("selected",id))
+                (hidden("op","agent"))(hidden("feed",id))(hidden("selected",id))
                 label{"Name" input required name="name" pattern="[A-Za-z0-9_\\-]+" maxlength="40" placeholder="atlas";}
                 label{"Role" input name="role" placeholder="Account recovery";}
                 button.button{"Add agent"}
@@ -102,7 +102,7 @@ fn hosts(s: &Value, id: i64) -> Markup {
     html! {
         @for h in array(s,"hosts"){
             h3{(text(&h["name"])) " · #" (h["id"])}
-            @for b in array(s,"boards").iter().filter(|b|array(h,"boards").contains(&b["id"])){
+            @for b in array(s,"feeds").iter().filter(|b|array(h,"feeds").contains(&b["id"])){
                 p.note{(board_label(s,b))}
             }
             @for k in array(s,"keys").iter().filter(|k|k["host"]==h["id"]){
@@ -110,15 +110,15 @@ fn hosts(s: &Value, id: i64) -> Markup {
             }
             (action("issue_host","host",&h["id"],"Issue key",id))
         }
-        @if array(s,"boards").is_empty(){p.note{"Create a board first."}}
+        @if array(s,"feeds").is_empty(){p.note{"Create a feed first."}}
         @else{
             details{summary.add{"New host" (icon("add"))}
                 form method="post" action="/manage"{
                     (hidden("op","host"))(hidden("selected",id))
                     label{"Host name" input required name="name" maxlength="80" placeholder="Codex";}
-                    fieldset{legend{"Allowed boards"}
-                        @for b in array(s,"boards"){
-                            label.choice{input type="checkbox" name={"board_" (b["id"])} checked[b["id"]==id];(board_label(s,b))}
+                    fieldset{legend{"Allowed feeds"}
+                        @for b in array(s,"feeds"){
+                            label.choice{input type="checkbox" name={"feed_" (b["id"])} checked[b["id"]==id];(board_label(s,b))}
                         }
                     }
                     button.button{"Create host and issue key"}
@@ -140,10 +140,10 @@ pub(super) fn settings(s: &Value, d: &Value, id: i64, agents: &[&Value], current
             }
             (action("issue_admin","",&Value::Null,"Issue admin key",id))
         }
-        @if let Some(board)=array(s,"boards").iter().find(|b|b["id"]==id){
-            details{summary{"Board details"(icon("more"))}
+        @if let Some(board)=array(s,"feeds").iter().find(|b|b["id"]==id){
+            details{summary{"Feed details"(icon("more"))}
                 dl{
-                    (term("Board ID",&board["id"]))
+                    (term("Feed ID",&board["id"]))
                     dt{"Delivery"}dd{(match text(&board["arm"]){"a"=>"Pull only","b"=>"Broadcast",_=>"Personalized feed"})}
                     (term("Active agents",&board["active"]))
                     (term("Messages",&board["posts"]))

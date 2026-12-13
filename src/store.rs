@@ -232,7 +232,7 @@ fn status(db: &Connection) -> Result<Value> {
         },
     )?;
     Ok(
-        json!({"projects":projects,"boards":boards,"hosts":crate::host::all(db)?,"keys":keys,"agents":members(db,0)?,"pending":count(db,"SELECT count(*) FROM jobs",[])?}),
+        json!({"projects":projects,"feeds":boards,"hosts":crate::host::all(db)?,"keys":keys,"agents":members(db,0)?,"pending":count(db,"SELECT count(*) FROM jobs",[])?}),
     )
 }
 fn members(db: &Connection, board: i64) -> Result<Vec<Value>> {
@@ -242,7 +242,7 @@ fn members(db: &Connection, board: i64) -> Result<Vec<Value>> {
         [board],
         |r| {
             Ok(json!({
-                "id":r.get::<_,i64>(0)?,"board":r.get::<_,i64>(1)?,"name":r.get::<_,String>(2)?,"role":r.get::<_,String>(3)?,"task":r.get::<_,String>(4)?,"files":r.get::<_,String>(5)?,"actions":r.get::<_,String>(6)?,"active":r.get::<_,bool>(7)?,"busy":r.get::<_,bool>(8)?,"unread":r.get::<_,i64>(9)?,"host":r.get::<_,Option<i64>>(10)?
+                "id":r.get::<_,i64>(0)?,"feed":r.get::<_,i64>(1)?,"name":r.get::<_,String>(2)?,"role":r.get::<_,String>(3)?,"task":r.get::<_,String>(4)?,"files":r.get::<_,String>(5)?,"actions":r.get::<_,String>(6)?,"active":r.get::<_,bool>(7)?,"busy":r.get::<_,bool>(8)?,"unread":r.get::<_,i64>(9)?,"host":r.get::<_,Option<i64>>(10)?
             }))
         },
     )
@@ -306,7 +306,7 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
         Boards | Register { .. } => bail!("host credential required"),
         Explain { .. } | State { .. } | Event { .. } => unreachable!(),
         Whoami => {
-            json!({"agent":agent,"board":board,"arm":arm,"working":working(db,agent)?.map(|(state,expires)|json!({"state":state,"expires":expires})),"profile":members(db,board)?.into_iter().find(|m|m["id"]==agent)})
+            json!({"agent":agent,"feed":board,"arm":arm,"working":working(db,agent)?.map(|(state,expires)|json!({"state":state,"expires":expires})),"profile":members(db,board)?.into_iter().find(|m|m["id"]==agent)})
         }
         Members => {
             json!({"agents":rows(db,"SELECT id,name,role FROM agents WHERE board=? AND active=1 ORDER BY id",[board],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?})))?})

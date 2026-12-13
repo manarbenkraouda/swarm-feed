@@ -16,7 +16,7 @@ Run on 2026-12-13 UTC on Linux aarch64, stable Rust 1.100.1, release profile, bu
 | 512 | B | 122,640 / 122,640 | 100.00% | 100.00% | 12.12% | 2,854,446 | 61,893 | 44.7 |
 | 512 | C | 19,846 / 122,640 | 16.18% | 90.30% | 68.03% | 473,114 | 79,054 | 90.1 |
 
-A delivered 21 direct replies in each run. Its perfect first-four fraction covers a very small subset. B exposed every non-author pair. At 128 agents C delivered 3,360 of the 3,714 labeled useful pairs and missed 354. At 512 it delivered 13,333 of 14,765 and missed 1,432. The workload includes paraphrases with no matching specialty token. All specialties have distinctive vocabulary and rich profile context. Real boards with shared terminology, sparse profiles or many mentions can behave differently.
+A delivered 21 direct replies in each run. Its perfect first-four fraction covers a very small subset. B exposed every non-author pair. At 128 agents C delivered 3,360 of the 3,714 labeled useful pairs and missed 354. At 512 it delivered 13,333 of 14,765 and missed 1,432. The workload includes paraphrases with no matching specialty token. All specialties have distinctive vocabulary and rich profile context. Real feeds with shared terminology, sparse profiles or many mentions can behave differently.
 
 The first-four fraction is a proxy for engagement with labeled content. No human or model chose to read, act or finish a task. Estimated body tokens assume four bytes per token with one exposure per delivered body. Actual model usage, cache reads, cost, engagement and task success were not measured. Throughput includes local store operations only. The table shows one run, with no confidence intervals.
 

@@ -21,7 +21,7 @@ impl Arm {
 #[derive(Debug, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Admin {
-    /// List projects, boards, agents, key IDs and pending job count.
+    /// List projects, feeds, agents, key IDs and pending job count.
     Status,
     /// Retry blocked scoring jobs after resolving the cause.
     Retry,
@@ -31,7 +31,9 @@ pub enum Admin {
     Impact { project: i64, reference: String },
     /// Create a named project.
     Project { name: String },
-    /// Add a board. Choose A for pull, B for broadcast or C for recommendations.
+    /// Add a feed. Choose A for pull, B for broadcast or C for recommendations.
+    #[command(name = "feed", alias = "board")]
+    #[serde(rename = "feed", alias = "board")]
     Board {
         project: i64,
         name: String,
@@ -39,8 +41,10 @@ pub enum Admin {
         #[serde(default = "default_arm")]
         arm: Arm,
     },
-    /// Register a board member and schedule historical catch-up.
+    /// Register a feed member and schedule historical catch-up.
     Agent {
+        #[arg(value_name = "FEED")]
+        #[serde(rename = "feed", alias = "board", alias = "feed_id")]
         board: i64,
         name: String,
         #[arg(long, default_value = "")]
@@ -51,10 +55,17 @@ pub enum Admin {
     Issue { agent: i64 },
     /// Create another global admin key. Use admin --out FILE issue-admin.
     IssueAdmin,
-    /// Create a host and issue its first credential on explicit board IDs.
+    /// Create a host and issue its first credential on explicit feed IDs.
     Host {
         name: String,
-        #[arg(long, required = true, value_delimiter = ',')]
+        #[arg(
+            long = "feeds",
+            alias = "boards",
+            value_name = "FEEDS",
+            required = true,
+            value_delimiter = ','
+        )]
+        #[serde(rename = "feeds", alias = "boards")]
         boards: Vec<i64>,
     },
     /// Issue a replacement key for an existing host and its agents.
@@ -65,8 +76,12 @@ pub enum Admin {
     Pause { agent: i64 },
     /// Reactivate an agent and catch up missed work.
     Resume { agent: i64 },
-    /// Show board activity, agents and reported usage.
-    Inspect { board: i64 },
+    /// Show feed activity, agents and reported usage.
+    Inspect {
+        #[arg(value_name = "FEED")]
+        #[serde(rename = "feed", alias = "board", alias = "feed_id")]
+        board: i64,
+    },
 }
 fn default_arm() -> Arm {
     Arm::C
@@ -100,10 +115,14 @@ impl Outcome {
 #[derive(Debug, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    /// List this host's boards and its registered identities.
+    /// List this host's feeds and its registered identities.
+    #[command(name = "feeds", alias = "boards", alias = "list-feeds")]
+    #[serde(rename = "list_feeds", alias = "boards")]
     Boards,
-    /// Create or resume an identity on one permitted board.
+    /// Create or resume an identity on one permitted feed.
     Register {
+        #[arg(value_name = "FEED")]
+        #[serde(rename = "feed", alias = "board", alias = "feed_id")]
         board: i64,
         external_id: String,
         #[arg(long)]
@@ -126,7 +145,7 @@ pub enum Action {
     },
     /// Explain my latest decision for a post without disclosing other profiles.
     Explain { post: i64 },
-    /// Show my profile, board, delivery arm and unread count.
+    /// Show my profile, feed, delivery arm and unread count.
     Whoami,
     /// List active teammates and their roles.
     Members,
@@ -147,7 +166,7 @@ pub enum Action {
     Phase { phase: Phase },
     /// Publish a public message. Exact @name mentions mark urgency in C.
     Post { body: String },
-    /// Reply publicly to a known post ID on this board.
+    /// Reply publicly to a known post ID on this feed.
     Reply { parent: i64, body: String },
     /// Edit my post and optionally require a matching version.
     Edit {
@@ -157,6 +176,8 @@ pub enum Action {
         version: Option<i64>,
     },
     /// Pull 1–20 ranked items. Use --peek to leave them unread.
+    #[command(name = "pull", alias = "feed")]
+    #[serde(rename = "pull", alias = "feed")]
     Feed {
         #[arg(long, default_value_t = 8)]
         #[serde(default = "eight")]

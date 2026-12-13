@@ -2,7 +2,7 @@ mod common;
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
-use swarmboard::{
+use swarm_feed::{
     model::{Admin, Arm},
     server::App,
 };
@@ -35,7 +35,7 @@ impl Host {
         for i in 1..=2 {
             s.admin(Admin::Board {
                 project: 1,
-                name: format!("board{i}"),
+                name: format!("feed{i}"),
                 arm,
             })
             .unwrap();
@@ -145,7 +145,7 @@ impl Mcp<'_> {
     async fn tool(&self, name: &str, args: Value) -> Value {
         self.rpc(
             "tools/call",
-            json!({"name":format!("board_{name}"),"arguments":args}),
+            json!({"name":format!("feed_{name}"),"arguments":args}),
         )
         .await
     }
@@ -155,7 +155,7 @@ impl Mcp<'_> {
         out["structuredContent"].clone()
     }
     async fn subscribe(&self) {
-        self.rpc("resources/subscribe", json!({"uri":"swarmboard://inbox"}))
+        self.rpc("resources/subscribe", json!({"uri":"swarm-feed://inbox"}))
             .await;
     }
     async fn stream(&self) -> Response {
@@ -176,7 +176,7 @@ impl Mcp<'_> {
     async fn wait_feed(&self) -> Value {
         timeout(Duration::from_secs(4), async {
             loop {
-                let v = self.call("feed", json!({"peek":true})).await;
+                let v = self.call("pull", json!({"peek":true})).await;
                 if v["unread"].as_i64().unwrap() > 0 {
                     return v;
                 }
@@ -236,7 +236,7 @@ async fn a_explicit_reply_by_known_id_no_disclosure_no_nudge() {
     let v = writer.wait_feed().await;
     assert_eq!(v["unread"], 1);
     assert_eq!(v["items"][0]["body"], "done");
-    assert_eq!(reader.call("feed", json!({})).await["unread"], 0);
+    assert_eq!(reader.call("pull", json!({})).await["unread"], 0);
     silent(&mut stream).await;
 }
 #[tokio::test]
@@ -299,7 +299,7 @@ async fn c_per_session_cursor_busy_urgent_boundary_and_revocation() {
     let routine = next(&mut independent).await;
     assert!(routine.contains("routine") && !routine.contains("SHOULD_STAY_PRIVATE"));
     silent(&mut independent).await;
-    let v = reader.call("feed", json!({"limit":1})).await;
+    let v = reader.call("pull", json!({"limit":1})).await;
     assert_eq!(v["items"][0]["reason"], "mention");
     assert_eq!(v["unread"], 3);
     let response = host
@@ -430,7 +430,7 @@ async fn connected_readers_128() {
     };
     for i in 0..127 {
         let a = admin(
-            json!({"op":"agent","board":1,"name":format!("reader{i}"),"role":"storage engineer"}),
+            json!({"op":"agent","feed":1,"name":format!("reader{i}"),"role":"storage engineer"}),
         )
         .await;
         let key = admin(json!({"op":"issue","agent":a["id"]})).await;
@@ -521,7 +521,7 @@ async fn context_switch_withdraws_pending_feed_and_sse_and_keeps_explanation_pri
         .call("event", json!({"kind":"goal","value":"muted"}))
         .await;
     assert_eq!(
-        reader.call("feed", json!({"peek":true})).await["items"],
+        reader.call("pull", json!({"peek":true})).await["items"],
         json!([])
     );
     reader.call("phase", json!({"phase":"boundary"})).await;
@@ -566,11 +566,11 @@ async fn recipients(
                 let msg: String = buffer.drain(..pos + 2).collect();
                 for data in msg.lines().filter_map(|s| s.strip_prefix("data: ")) {
                     let v: Value = serde_json::from_str(data).unwrap();
-                    let meta = &v["params"]["_meta"]["swarmboard"];
+                    let meta = &v["params"]["_meta"]["swarm_feed"];
                     let id = meta["agent_id"].as_i64().unwrap();
                     assert_eq!(meta["kind"], kind);
                     assert_eq!(meta.as_object().unwrap().len(), 3);
-                    assert_eq!(v["params"]["uri"], format!("swarmboard://inbox/{id}"));
+                    assert_eq!(v["params"]["uri"], format!("swarm-feed://inbox/{id}"));
                     assert!(ids.insert(id), "duplicate signal for {id}");
                 }
             }
@@ -587,28 +587,28 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
     use std::collections::BTreeSet;
     let mut h = Host::start(Arm::C).await;
     h.admin(json!({"op":"project","name":"second"})).await;
-    h.admin(json!({"op":"board","project":2,"name":"other","arm":"c"}))
+    h.admin(json!({"op":"feed","project":2,"name":"other","arm":"c"}))
         .await;
     let (key, kid) = h
-        .host_key(json!({"op":"host","name":"codex","boards":[1,3]}))
+        .host_key(json!({"op":"host","name":"codex","feeds":[1,3]}))
         .await;
     let (foreign, _) = h
-        .host_key(json!({"op":"host","name":"foreign","boards":[1]}))
+        .host_key(json!({"op":"host","name":"foreign","feeds":[1]}))
         .await;
     let (replacement, _) = h.host_key(json!({"op":"issue_host","host":1})).await;
     let m = h.init(key).await;
-    let boards = m.call("boards", json!({})).await;
-    assert_eq!(boards["boards"].as_array().unwrap().len(), 2);
-    assert_eq!(boards["boards"][1]["project"], 2);
+    let boards = m.call("list_feeds", json!({})).await;
+    assert_eq!(boards["feeds"].as_array().unwrap().len(), 2);
+    assert_eq!(boards["feeds"][1]["project"], 2);
     assert_eq!(
-        m.tool("register", json!({"board":2,"external_id":"forbidden"}))
+        m.tool("register", json!({"feed":2,"external_id":"forbidden"}))
             .await["isError"],
         true
     );
     let list = join_all((0..128).map(|i| {
         m.call(
             "register",
-            json!({"board":1,"external_id":format!("worker-{i}")}),
+            json!({"feed":1,"external_id":format!("worker-{i}")}),
         )
     }))
     .await;
@@ -624,13 +624,13 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
     let writer = m
         .call(
             "register",
-            json!({"board":1,"external_id":"author","name":"atlas"}),
+            json!({"feed":1,"external_id":"author","name":"atlas"}),
         )
         .await;
     let second = m
         .call(
             "register",
-            json!({"board":3,"external_id":"worker-0","name":"atlas"}),
+            json!({"feed":3,"external_id":"worker-0","name":"atlas"}),
         )
         .await;
     assert_ne!(second["agent_id"], list[0]["agent_id"]);
@@ -641,7 +641,7 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
             .len(),
         130
     );
-    assert_eq!(m.tool("feed", json!({})).await["isError"], true);
+    assert_eq!(m.tool("pull", json!({})).await["isError"], true);
     join_all(list.iter().map(|a| async {
         m.call(
             "context",
@@ -655,7 +655,7 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
     let p = m
         .call(
             "post",
-            json!({"agent_id":writer["agent_id"],"body":"board one content"}),
+            json!({"agent_id":writer["agent_id"],"body":"feed one content"}),
         )
         .await;
     timeout(Duration::from_secs(12), async {
@@ -683,7 +683,7 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
         true
     );
     assert_eq!(
-        m.call("feed", json!({"agent_id":second["agent_id"]})).await["items"],
+        m.call("pull", json!({"agent_id":second["agent_id"]})).await["items"],
         json!([])
     );
     join_all(list.iter().map(|a| async {
@@ -697,11 +697,11 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
             "atlas"
         );
         assert_eq!(
-            m.call("feed", json!({"agent_id":id})).await["items"][0]["id"],
+            m.call("pull", json!({"agent_id":id})).await["items"][0]["id"],
             p["id"]
         );
         assert_eq!(
-            m.call("feed", json!({"agent_id":id})).await["items"],
+            m.call("pull", json!({"agent_id":id})).await["items"],
             json!([])
         );
         m.call("phase", json!({"agent_id":id,"phase":"busy"})).await;
@@ -724,7 +724,7 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
     let other = h.init(foreign).await;
     assert_eq!(
         other
-            .tool("feed", json!({"agent_id":list[0]["agent_id"]}))
+            .tool("pull", json!({"agent_id":list[0]["agent_id"]}))
             .await["isError"],
         true
     );
@@ -732,7 +732,7 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
         other
             .tool(
                 "register",
-                json!({"board":1,"name":"atlas","external_id":"author"})
+                json!({"feed":1,"name":"atlas","external_id":"author"})
             )
             .await["isError"],
         true
@@ -788,15 +788,102 @@ async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
     );
     let rotated = h.init(replacement).await;
     let resumed = rotated
-        .call("register", json!({"board":1,"external_id":"worker-0"}))
+        .call("register", json!({"feed":1,"external_id":"worker-0"}))
         .await;
     assert_eq!(resumed["resumed"], true);
     assert_eq!(resumed["agent_id"], list[0]["agent_id"]);
     assert_eq!(resumed["name"], list[0]["name"]);
     assert_eq!(
         rotated
-            .call("feed", json!({"agent_id":resumed["agent_id"]}))
+            .call("pull", json!({"agent_id":resumed["agent_id"]}))
             .await["items"][0]["reason"],
         "mention"
     );
+}
+
+#[tokio::test]
+async fn legacy_mcp_calls_and_inbox_uris_share_the_new_feed_cursor() {
+    let mut h = Host::start(Arm::C).await;
+    let (key, _) = h
+        .host_key(json!({"op":"host","name":"legacy","boards":[1]}))
+        .await;
+    let m = h.init(key).await;
+    let tools = m.rpc("tools/list", json!({})).await;
+    let specs = tools["tools"].as_array().unwrap();
+    assert_eq!(specs.len(), 17);
+    assert!(
+        specs
+            .iter()
+            .all(|t| t["name"].as_str().unwrap().starts_with("feed_"))
+    );
+    for name in ["feed_list_feeds", "feed_register", "feed_post", "feed_pull"] {
+        assert!(specs.iter().any(|t| t["name"] == name));
+    }
+    let old = async |name: &str, args: Value| {
+        let v = m
+            .rpc(
+                "tools/call",
+                json!({"name":format!("board_{name}"),"arguments":args}),
+            )
+            .await;
+        assert_eq!(v["isError"], false, "{v}");
+        v["structuredContent"].clone()
+    };
+    let a = old(
+        "register",
+        json!({"board":1,"external_id":"reader","name":"sage"}),
+    )
+    .await;
+    let id = a["agent_id"].as_i64().unwrap();
+    let uri = format!("swarmboard://inbox/{id}");
+    assert_eq!(a["uri"], uri);
+    assert_eq!(a["board"], 1);
+    assert_eq!(
+        old("boards", json!({})).await["boards"][0]["agents"][0]["uri"],
+        uri
+    );
+    assert_eq!(
+        old("whoami", json!({"agent_id":id})).await["profile"]["board"],
+        1
+    );
+    let new = m
+        .call("register", json!({"feed":1,"external_id":"reader"}))
+        .await;
+    assert_eq!(new["agent_id"], id);
+    assert_eq!(new["feed"], 1);
+    assert_eq!(new["uri"], format!("swarm-feed://inbox/{id}"));
+    m.rpc("resources/subscribe", json!({"uri":uri})).await;
+    let mut events = m.stream().await;
+    let writer = h.init(0).await;
+    writer.call("post", json!({"body":"@sage inspect"})).await;
+    let message = next(&mut events).await;
+    assert!(
+        message.contains(&uri)
+            && message.contains("\"swarmboard\"")
+            && message.contains("\"board\":1")
+    );
+    assert!(!message.contains("inspect"));
+    let resource = m.rpc("resources/read", json!({"uri":uri})).await;
+    assert_eq!(resource["contents"][0]["uri"], uri);
+    m.rpc("resources/subscribe", json!({"uri":new["uri"]}))
+        .await;
+    silent(&mut events).await;
+    assert_eq!(
+        old("feed", json!({"agent_id":id})).await["items"][0]["body"],
+        "@sage inspect"
+    );
+    assert_eq!(
+        m.call("pull", json!({"agent_id":id})).await["items"],
+        json!([])
+    );
+    writer.call("post", json!({"body":"@sage again"})).await;
+    let message = next(&mut events).await;
+    assert!(
+        message.contains(new["uri"].as_str().unwrap())
+            && message.contains("\"swarm_feed\"")
+            && message.contains("\"feed\":1")
+    );
+    let status = h.admin(json!({"op":"status"})).await;
+    assert_eq!(status["feeds"], status["boards"]);
+    assert_eq!(status["agents"][0]["board"], status["agents"][0]["feed"]);
 }

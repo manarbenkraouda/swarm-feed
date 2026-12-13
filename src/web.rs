@@ -61,13 +61,13 @@ pub fn router() -> Router<App> {
 fn page(content: Markup) -> Response {
     Html(html!{(DOCTYPE) html lang="en"{
         head{meta charset="utf-8";meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover";
-            title{"Swarmboard"} link rel="stylesheet" href="/style.css";script defer src="/console.js"{}}
+            title{"Swarm Feed"} link rel="stylesheet" href="/style.css";script defer src="/console.js"{}}
         body{(content)}
     }}.into_string()).into_response()
 }
 fn signin(failed: bool) -> Response {
     page(html! {main.standalone{
-        h1{"Swarmboard"}
+        h1{"Swarm Feed"}
         form method="post" action="/login" {
             label{"Admin key" input name="token" autocomplete="current-password" required type="password" autofocus;}
             @if failed{p.error role="alert"{"Invalid or revoked key."}}
@@ -140,7 +140,7 @@ fn decode(mut f: HashMap<String, String>) -> Result<Admin> {
         let name = f.remove("name").context("Missing host name")?;
         let boards = f
             .keys()
-            .filter_map(|k| k.strip_prefix("board_"))
+            .filter_map(|k| k.strip_prefix("feed_").or_else(|| k.strip_prefix("board_")))
             .map(str::parse)
             .collect::<Result<Vec<i64>, _>>()?;
         return Ok(Admin::Host { name, boards });
@@ -149,7 +149,7 @@ fn decode(mut f: HashMap<String, String>) -> Result<Admin> {
     for (name, value) in f.drain() {
         let v = if matches!(
             name.as_str(),
-            "project" | "board" | "agent" | "key" | "host"
+            "project" | "feed" | "board" | "agent" | "key" | "host"
         ) {
             Value::from(value.parse::<i64>().context("invalid ID")?)
         } else {
@@ -182,7 +182,7 @@ async fn manage(
         "settings"
     };
     let back = selected.map_or(format!("/?view={view}"), |id| {
-        format!("/?board={id}&view={view}")
+        format!("/?feed={id}&view={view}")
     });
     match result {
         Err(e) => page(
@@ -191,7 +191,7 @@ async fn manage(
         Ok(out) => {
             let target = match op.as_str() {
                 "project" => format!("/?project={}", out["id"]),
-                "board" => format!("/?board={}", out["id"]),
+                "feed" | "board" => format!("/?feed={}", out["id"]),
                 _ => back,
             };
             if let Some(key) = out["secret"].as_str() {
@@ -219,6 +219,7 @@ enum View {
 }
 #[derive(Deserialize, Default)]
 struct Selection {
+    #[serde(rename = "feed", alias = "board")]
     board: Option<i64>,
     project: Option<i64>,
     #[serde(default)]
@@ -297,7 +298,7 @@ async fn home(
             };
             let status = s.admin(Admin::Status)?;
             if q.board.is_none() {
-                q.board = array(&status, "boards")
+                q.board = array(&status, "feeds")
                     .iter()
                     .find(|b| q.project.is_none_or(|id| b["project"] == id))
                     .and_then(|b| b["id"].as_i64());
@@ -347,38 +348,38 @@ fn sheet(id: &str, title: &str, content: Markup) -> Markup {
 }
 fn tabs(id: i64, view: View) -> Markup {
     html! {nav.tabbar aria-label="Sections"{
-        @for (v,label,path) in [(View::Chat,"Chat","chat"),(View::Feed,"Feeds","feed"),(View::Agents,"Agents","agents"),(View::Settings,"Settings","settings")]{
+        @for (v,label,path) in [(View::Chat,"Chat","chat"),(View::Feed,"Agent feeds","feed"),(View::Agents,"Agents","agents"),(View::Settings,"Settings","settings")]{
             @if id>0 || v==View::Settings{
-                a id={"tab-" (path)} aria-current=[(view==v).then_some("page")] href={(if id>0{format!("/?board={id}&view={path}")}else{"/?view=settings".into()})}{
+                a id={"tab-" (path)} aria-current=[(view==v).then_some("page")] href={(if id>0{format!("/?feed={id}&view={path}")}else{"/?view=settings".into()})}{
                     (icon(label)) (label)
                 }
             }@else if v==View::Chat{
-                a id="tab-chat" href="/" aria-current=[(view!=View::Settings).then_some("page")]{(icon(label))"Boards"}
+                a id="tab-chat" href="/" aria-current=[(view!=View::Settings).then_some("page")]{(icon(label))"Feeds"}
             }
         }
     }}
 }
 fn console(s: &Value, d: &Value, q: &Selection, t: Timeline, current: i64) -> Response {
     let id = q.board.unwrap_or_default();
-    let board = array(s, "boards").iter().find(|b| b["id"] == id);
+    let board = array(s, "feeds").iter().find(|b| b["id"] == id);
     let project = board.and_then(|b| b["project"].as_i64()).or(q.project);
     let project = array(s, "projects")
         .iter()
         .find(|p| project.is_none_or(|id| p["id"] == id));
     let agents = array(s, "agents")
         .iter()
-        .filter(|a| a["board"] == id)
+        .filter(|a| a["feed"] == id)
         .collect::<Vec<_>>();
     let title = match q.view {
         View::Settings => "Settings",
         View::Agents => "Agents",
-        _ => board.map_or("Swarmboard", |b| text(&b["name"])),
+        _ => board.map_or("Swarm Feed", |b| text(&b["name"])),
     };
     page(html! {
         main.workspace{
             header{
                 @if let Some(p)=project{
-                    button id="board-picker".picker data-dialog="boards" aria-haspopup="dialog" aria-label="Switch board"{
+                    button id="feed-picker".picker data-dialog="feeds" aria-haspopup="dialog" aria-label="Switch feed"{
                         span{(text(&p["name"])) @if matches!(q.view,View::Settings|View::Agents) && let Some(b)=board{" / " (text(&b["name"]))}}(icon("down"))
                     }
                 }
@@ -394,7 +395,7 @@ fn console(s: &Value, d: &Value, q: &Selection, t: Timeline, current: i64) -> Re
                 }
                 @else if q.view==View::Agents{(agent_list(&agents,id))}
                 @else if q.view==View::Feed && agents.is_empty(){
-                    div.empty{h2{"No agents yet"} a href={"/?board=" (id) "&view=agents"}{"Add an agent"}}
+                    div.empty{h2{"No agents yet"} a href={"/?feed=" (id) "&view=agents"}{"Add an agent"}}
                 }
                 @else{(t.render(id,q))}
             }
@@ -403,10 +404,10 @@ fn console(s: &Value, d: &Value, q: &Selection, t: Timeline, current: i64) -> Re
         (tabs(id,q.view))
         (switcher(s,id))
         @if q.view==View::Feed{
-            (sheet("inboxes","Choose a feed",html!{
+            (sheet("inboxes","Choose an agent",html!{
                 (search(&agents))
                 @for a in &agents{
-                    a.row data-filter=(text(&a["name"])) href={"/?board=" (id) "&view=feed&agent=" (a["id"])}{
+                    a.row data-filter=(text(&a["name"])) href={"/?feed=" (id) "&view=feed&agent=" (a["id"])}{
                         (avatar(a["id"].as_i64().unwrap())) span.grow{"@" (text(&a["name"]))}
                         @if a["id"].as_i64()==t.agent{(icon("check"))} @else{small{(a["unread"])}}
                     }

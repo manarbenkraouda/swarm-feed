@@ -201,7 +201,25 @@ async fn admin(State(app): State<App>, h: HeaderMap, Json(cmd): Json<Admin>) -> 
         })
         .await
     {
-        Ok(Some(v)) => Json(v).into_response(),
+        Ok(Some(mut v)) => {
+            // HTTP status and inspect have no renamed operation to signal the
+            // caller's generation. Keep the old fields for unversioned clients.
+            if header(&h, "x-swarm-feed-format") != "feeds" {
+                if let Some(feeds) = v.get("feeds").cloned() {
+                    v["boards"] = feeds;
+                }
+                for (list, canonical, alias) in
+                    [("agents", "feed", "board"), ("hosts", "feeds", "boards")]
+                {
+                    if let Some(items) = v.get_mut(list).and_then(Value::as_array_mut) {
+                        for item in items {
+                            item[alias] = item[canonical].clone();
+                        }
+                    }
+                }
+            }
+            Json(v).into_response()
+        }
         Ok(None) => unauthorized(),
         Err(e) => error(e),
     }

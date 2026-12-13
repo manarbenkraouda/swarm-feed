@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use swarmboard::{
+use swarm_feed::{
     model::{Action, Admin},
     server::App,
     store::{Store, count},
@@ -20,24 +20,17 @@ use tokio::net::TcpListener;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Public boards and interrupt-free ranked inboxes for agent teams"
+    about = "Swarm Feed routes relevant updates to each agent’s ranked inbox"
 )]
 struct Cli {
-    #[arg(
-        long,
-        global = true,
-        env = "SWARMBOARD_DB",
-        default_value = "swarmboard.db"
-    )]
-    db: PathBuf,
-    #[arg(
-        long,
-        global = true,
-        env = "SWARMBOARD_URL",
-        default_value = "http://127.0.0.1:8780"
-    )]
-    url: String,
-    #[arg(long, global = true, env = "SWARMBOARD_KEY_FILE")]
+    /// SQLite file. Defaults to swarm-feed.db on new installs.
+    #[arg(long, global = true, env = "SWARM_FEED_DB")]
+    db: Option<PathBuf>,
+    /// Server origin. Defaults to http://127.0.0.1:8780.
+    #[arg(long, global = true, env = "SWARM_FEED_URL")]
+    url: Option<String>,
+    /// Read a credential from a file, or set SWARM_FEED_KEY.
+    #[arg(long, global = true, env = "SWARM_FEED_KEY_FILE")]
     key_file: Option<PathBuf>,
     /// Select a host-owned agent for this invocation.
     #[arg(long, global = true)]
@@ -60,10 +53,10 @@ enum Command {
         origin: Option<String>,
         #[arg(long, env = "OPENROUTER_API_KEY_FILE")]
         openrouter_key_file: Option<PathBuf>,
-        #[arg(long,env="OPENROUTER_EMBEDDING_MODEL",default_value=swarmboard::provider::DEFAULT_EMBED)]
+        #[arg(long,env="OPENROUTER_EMBEDDING_MODEL",default_value=swarm_feed::provider::DEFAULT_EMBED)]
         embedding_model: String,
         /// Only openai/gpt-6-luna-decisions is supported. Remove old Jev overrides.
-        #[arg(long,env="OPENROUTER_DECISION_MODEL",default_value=swarmboard::provider::LUNA)]
+        #[arg(long,env="OPENROUTER_DECISION_MODEL",default_value=swarm_feed::provider::LUNA)]
         decision_model: String,
         /// Allow OpenAI Safety Retention for Luna only. Embedding routing stays unchanged.
         #[arg(long)]
@@ -77,14 +70,14 @@ enum Command {
         #[arg(long)]
         mock_openrouter: Option<SocketAddr>,
     },
-    /// Manage projects, boards, agents and keys.
+    /// Manage projects, feeds, agents and keys.
     Admin {
         #[command(subcommand)]
         command: Admin,
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Call a board tool through Streamable HTTP MCP.
+    /// Call a feed tool through Streamable HTTP MCP.
     Agent {
         #[command(subcommand)]
         command: Action,
@@ -148,7 +141,7 @@ impl Mcp<'_> {
         req.json(&v)
     }
     async fn start(&mut self) -> Result<()> {
-        let res=self.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"swarmboard-cli","version":"1"}}),Some(1)).send().await?;
+        let res=self.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"swarm-feed-cli","version":"1"}}),Some(1)).send().await?;
         let sid = res.headers().get("mcp-session-id").cloned();
         parse(res).await?;
         self.sid = sid.context("missing session")?.to_str()?.into();
@@ -160,7 +153,7 @@ impl Mcp<'_> {
     }
     async fn call(&self, action: Action, agent_id: Option<i64>) -> Result<Value> {
         let mut args = serde_json::to_value(action)?;
-        let name = format!("board_{}", args["op"].as_str().unwrap());
+        let name = format!("feed_{}", args["op"].as_str().unwrap());
         args.as_object_mut()
             .unwrap()
             .retain(|k, v| k != "op" && !v.is_null());
@@ -180,7 +173,7 @@ impl Mcp<'_> {
     }
     async fn watch(&self, agent_id: Option<i64>) -> Result<Value> {
         let uris = if let Some(a) = agent_id {
-            vec![swarmboard::host::inbox(a)]
+            vec![swarm_feed::host::inbox(a)]
         } else {
             let result = parse(
                 self.request("resources/list", json!({}), Some(2))
@@ -235,17 +228,29 @@ impl Mcp<'_> {
 #[tokio::main(worker_threads = 3)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let db = cli
+        .db
+        .or_else(|| std::env::var_os("SWARMBOARD_DB").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            let path = PathBuf::from("swarm-feed.db");
+            let previous = PathBuf::from("swarmboard.db");
+            if !path.exists() && previous.is_file() {
+                previous
+            } else {
+                path
+            }
+        });
     match cli.command {
         Command::Init { out } => {
-            ensure!(!cli.db.exists(), "database already exists");
+            ensure!(!db.exists(), "database already exists");
             let mut file = private_file(&out)?;
-            private_file(&cli.db)?;
-            let mut store = Store::open(&cli.db)?;
+            private_file(&db)?;
+            let mut store = Store::open(&db)?;
             writeln!(file, "{}", store.bootstrap()?)?;
             file.sync_all()?;
             println!(
                 "Initialized {}. Admin credential saved to {}",
-                cli.db.display(),
+                db.display(),
                 out.display()
             );
             return Ok(());
@@ -261,7 +266,7 @@ async fn main() -> Result<()> {
             repo,
             mock_openrouter,
         } => {
-            use swarmboard::provider::*;
+            use swarm_feed::provider::*;
             ensure!(
                 decision_model == LUNA,
                 "Only {LUNA} is supported. Remove or update --decision-model or OPENROUTER_DECISION_MODEL."
@@ -278,8 +283,8 @@ async fn main() -> Result<()> {
             if allow_luna_safety_retention {
                 engine = engine.with_luna_safety_retention();
             }
-            ensure!(cli.db.is_file(), "run swarmboard init first");
-            let mut store = Store::open(&cli.db)?;
+            ensure!(db.is_file(), "run swarm-feed init first");
+            let mut store = Store::open(&db)?;
             store.configure(Some(std::sync::Arc::new(engine)), &repo)?;
             ensure!(
                 count(
@@ -293,7 +298,7 @@ async fn main() -> Result<()> {
             let addr = listener.local_addr()?;
             let app = App::new(store, addr, origin)?;
             let worker = app.worker();
-            eprintln!("Swarmboard listening on {addr}");
+            eprintln!("Swarm Feed listening on {addr}");
             axum::serve(listener, app.router()).await?;
             worker.abort();
             return Ok(());
@@ -304,13 +309,17 @@ async fn main() -> Result<()> {
             mock_openrouter,
         } => {
             return tokio::task::spawn_blocking(move || {
-                swarmboard::bench::run(&sizes, posts, mock_openrouter)
+                swarm_feed::bench::run(&sizes, posts, mock_openrouter)
             })
             .await?;
         }
         _ => (),
     }
-    let url = cli.url.trim_end_matches('/');
+    let origin = cli
+        .url
+        .or_else(|| std::env::var("SWARMBOARD_URL").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:8780".into());
+    let url = origin.trim_end_matches('/');
     let u = url::Url::parse(url)?;
     ensure!(
         u.origin().ascii_serialization() == url
@@ -321,7 +330,14 @@ async fn main() -> Result<()> {
     );
     let token = match cli.key_file {
         Some(path) => fs::read_to_string(path)?,
-        None => std::env::var("SWARMBOARD_KEY").context("provide --key-file or SWARMBOARD_KEY")?,
+        None => match std::env::var("SWARM_FEED_KEY") {
+            Ok(raw) => raw,
+            Err(_) => match std::env::var_os("SWARMBOARD_KEY_FILE") {
+                Some(path) => fs::read_to_string(path)?,
+                None => std::env::var("SWARMBOARD_KEY")
+                    .context("provide --key-file or SWARM_FEED_KEY")?,
+            },
+        },
     };
     let token = token.trim();
     let client = Client::builder()
@@ -344,6 +360,7 @@ async fn main() -> Result<()> {
         let mut result = parse(
             client
                 .post(format!("{url}/api/admin"))
+                .header("x-swarm-feed-format", "feeds")
                 .bearer_auth(token)
                 .timeout(Duration::from_secs(30))
                 .json(&command)

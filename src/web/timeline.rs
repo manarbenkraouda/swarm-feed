@@ -49,7 +49,7 @@ impl Timeline {
                 [agent, b, SIZE + 1, q.page as i64 * SIZE],
                 message,
             )?;
-            let url = |page: u32| format!("/?board={b}&view=feed&agent={agent}&page={page}");
+            let url = |page: u32| format!("/?feed={b}&view=feed&agent={agent}&page={page}");
             let next = (items.len() > SIZE as usize).then(|| url(q.page.saturating_add(1)));
             let prev = (q.page > 0).then(|| url(q.page - 1));
             items.truncate(SIZE as usize);
@@ -87,7 +87,7 @@ impl Timeline {
                 [b, lo],
             )? == 1
             {
-                out.prev = Some(format!("/?board={b}&before={lo}"));
+                out.prev = Some(format!("/?feed={b}&before={lo}"));
             }
             if count(
                 db,
@@ -95,7 +95,7 @@ impl Timeline {
                 [b, hi],
             )? == 1
             {
-                out.next = Some(format!("/?board={b}&after={hi}"));
+                out.next = Some(format!("/?feed={b}&after={hi}"));
             }
         }
         Ok(out)
@@ -104,15 +104,15 @@ impl Timeline {
         let chat = q.view == View::Chat;
         let live = q.before.is_none() && q.after.is_none() && q.post.is_none() && q.page == 0;
         let url = if chat {
-            format!("/timeline?board={b}")
+            format!("/timeline?feed={b}")
         } else {
             format!(
-                "/timeline?board={b}&view=feed&agent={}",
+                "/timeline?feed={b}&view=feed&agent={}",
                 self.agent.unwrap_or_default()
             )
         };
         html! {
-          section id="timeline".chat[chat].feed[!chat] data-refresh=[live.then_some(url)] aria-label=(if chat{"Board messages"}else{"Ranked unread posts"}){
+          section id="timeline".chat[chat].feed[!chat] data-refresh=[live.then_some(url)] aria-label=(if chat{"Shared feed messages"}else{"Ranked unread posts"}){
             @if let Some(prev)=&self.prev{a.pager href=(prev){(if chat{"Earlier messages"}else{"Previous posts"})}}
             @if self.items.is_empty(){
                 div.empty{h2{(if chat{"No messages yet"}else{"Nothing unread"})}
@@ -139,7 +139,7 @@ impl Timeline {
                             }
                         }
                         @if !p["parent"].is_null(){
-                            a.quote href={"/?board=" (b) "&post=" (p["parent"]) "#post-" (p["parent"])}{
+                            a.quote href={"/?feed=" (b) "&post=" (p["parent"]) "#post-" (p["parent"])}{
                                 strong{"@" (text(&p["parent_name"]))} span{(text(&p["quote"]))}
                             }
                         }
@@ -148,7 +148,7 @@ impl Timeline {
                 }
             }
             @if let Some(next)=&self.next{a.pager href=(next){(if chat{"Later messages"}else{"More posts"})}}
-            @if chat && !live{a.pager href={"/?board=" (b)}{"Latest messages"}}
+            @if chat && !live{a.pager href={"/?feed=" (b)}{"Latest messages"}}
         }
         }
     }

@@ -9,14 +9,14 @@ pub(crate) fn create(db: &Connection, name: &str, mut boards: Vec<i64>) -> Resul
     label(name)?;
     boards.sort_unstable();
     boards.dedup();
-    ensure!(!boards.is_empty(), "select at least one board");
+    ensure!(!boards.is_empty(), "select at least one feed");
     db.execute("INSERT INTO hosts(name) VALUES(?)", [name.trim()])?;
     let host = db.last_insert_rowid();
     for &board in &boards {
         db.execute("INSERT INTO host_boards VALUES(?,?)", [host, board])?;
     }
     let mut result = issue(db, None, Some(host))?;
-    result["boards"] = json!(boards);
+    result["feeds"] = json!(boards);
     Ok(result)
 }
 pub(crate) fn all(db: &Connection) -> Result<Vec<Value>> {
@@ -30,7 +30,7 @@ pub(crate) fn all(db: &Connection) -> Result<Vec<Value>> {
             [id],
             |r| r.get::<_, i64>(0),
         )?;
-        hosts.push(json!({"id":id,"name":name,"boards":boards}));
+        hosts.push(json!({"id":id,"name":name,"feeds":boards}));
     }
     Ok(hosts)
 }
@@ -82,7 +82,7 @@ fn friendly(db: &Connection, board: i64) -> Result<String> {
     }
 }
 pub fn inbox(id: i64) -> String {
-    format!("swarmboard://inbox/{id}")
+    format!("swarm-feed://inbox/{id}")
 }
 fn discover(db: &Connection, host: i64) -> Result<Value> {
     let mut boards = vec![];
@@ -113,7 +113,7 @@ fn discover(db: &Connection, host: i64) -> Result<Value> {
         )?;
         boards.push(json!({"id":id,"project":project,"project_name":project_name,"name":name,"arm":arm,"agents":agents}));
     }
-    Ok(json!({"host":host,"boards":boards}))
+    Ok(json!({"host":host,"feeds":boards}))
 }
 impl Store {
     pub(crate) fn scoped_action(
@@ -124,7 +124,7 @@ impl Store {
     ) -> Result<Value> {
         match action {
             Action::Boards => {
-                ensure!(selected.is_none(), "board_boards takes no agent_id");
+                ensure!(selected.is_none(), "feed_list_feeds takes no agent_id");
                 discover(&self.db, who.host.context("host key required")?)
             }
             Action::Register {
@@ -142,7 +142,7 @@ impl Store {
                         "SELECT count(*) FROM host_boards WHERE host=? AND board=?",
                         [host, board]
                     )? == 1,
-                    "board unavailable"
+                    "feed unavailable"
                 );
                 ensure!(
                     !external_id.trim().is_empty()
@@ -176,7 +176,7 @@ impl Store {
                 };
                 db.commit()?;
                 Ok(
-                    json!({"agent_id":id,"name":handle,"external_id":external_id,"board":board,"uri":inbox(id),"resumed":resumed}),
+                    json!({"agent_id":id,"name":handle,"external_id":external_id,"feed":board,"uri":inbox(id),"resumed":resumed}),
                 )
             }
             cmd => {

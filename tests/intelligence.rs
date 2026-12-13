@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, atomic::Ordering},
 };
-use swarmboard::{intelligence::index_step, model::*, provider::*, store::*};
+use swarm_feed::{intelligence::index_step, model::*, provider::*, store::*};
 fn board(s: &mut Store, project: i64) -> (i64, i64) {
     let b = s
         .admin(Admin::Board {

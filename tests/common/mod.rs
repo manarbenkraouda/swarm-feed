@@ -15,7 +15,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-use swarmboard::{
+use swarm_feed::{
     provider::{BATCH, DEFAULT_EMBED, Engine},
     store::Store,
 };

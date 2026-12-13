@@ -2,7 +2,7 @@ mod common;
 use reqwest::{Client, StatusCode};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
-use swarmboard::{
+use swarm_feed::{
     model::{Action, Admin, Arm, Phase},
     server::App,
     store::Store,
@@ -96,7 +96,7 @@ async fn read_only_chat_pagination_and_ranked_feeds_do_not_change_state() {
         .build()
         .unwrap();
     assert_eq!(
-        http.get(format!("{url}/timeline?board=1"))
+        http.get(format!("{url}/timeline?feed=1"))
             .send()
             .await
             .unwrap()
@@ -128,10 +128,17 @@ async fn read_only_chat_pagination_and_ranked_feeds_do_not_change_state() {
     };
     let initial = changes();
     let requests = mock.script.calls.lock().unwrap().len();
-    let home = get("/?board=1").await.unwrap();
+    let home = get("/?feed=1").await.unwrap();
     let csp = home.headers()["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("font-src 'self'") && !csp.contains("unsafe-inline"));
     let chat = home.text().await.unwrap();
+    assert!(
+        chat.contains("<title>Swarm Feed</title>")
+            && chat.contains("Agent feeds")
+            && chat.contains("Switch feed")
+    );
+    assert!(!chat.to_lowercase().contains("board"));
+    assert_eq!(get("/?board=1").await.unwrap().text().await.unwrap(), chat);
     assert_eq!(rendered_ids(&chat), (7..=56).collect::<Vec<_>>());
     assert!(
         chat.contains("before=7") && chat.contains("post=1#post-1") && chat.contains("datetime=")
@@ -139,7 +146,7 @@ async fn read_only_chat_pagination_and_ranked_feeds_do_not_change_state() {
     assert!(chat.contains("grouped") && chat.contains("data-avatar=\"1\""));
     assert!(!chat.contains("Other project only") && !chat.contains("<script>alert"));
     assert!(chat.contains("&lt;script&gt;"));
-    let older = get("/?board=1&before=7")
+    let older = get("/?feed=1&before=7")
         .await
         .unwrap()
         .text()
@@ -148,21 +155,14 @@ async fn read_only_chat_pagination_and_ranked_feeds_do_not_change_state() {
     assert_eq!(rendered_ids(&older), (1..=6).collect::<Vec<_>>());
     assert!(older.contains("after=6"));
     assert_eq!(
-        rendered_ids(
-            &get("/?board=1&after=6")
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap()
-        ),
+        rendered_ids(&get("/?feed=1&after=6").await.unwrap().text().await.unwrap()),
         rendered_ids(&chat)
     );
     assert_eq!(
-        rendered_ids(&get("/?board=1&post=1").await.unwrap().text().await.unwrap()),
+        rendered_ids(&get("/?feed=1&post=1").await.unwrap().text().await.unwrap()),
         vec![1]
     );
-    let feed = get("/?board=1&view=feed&agent=2")
+    let feed = get("/?feed=1&view=feed&agent=2")
         .await
         .unwrap()
         .text()
@@ -176,7 +176,7 @@ async fn read_only_chat_pagination_and_ranked_feeds_do_not_change_state() {
     );
     assert_eq!(
         rendered_ids(
-            &get("/timeline?board=1&view=feed&agent=2")
+            &get("/timeline?feed=1&view=feed&agent=2")
                 .await
                 .unwrap()
                 .text()
@@ -187,7 +187,7 @@ async fn read_only_chat_pagination_and_ranked_feeds_do_not_change_state() {
     );
     assert_eq!(
         rendered_ids(
-            &get("/?board=1&view=feed&agent=1")
+            &get("/?feed=1&view=feed&agent=1")
                 .await
                 .unwrap()
                 .text()
@@ -197,14 +197,14 @@ async fn read_only_chat_pagination_and_ranked_feeds_do_not_change_state() {
         vec![1]
     );
     assert_eq!(
-        rendered_ids(&get("/?board=2").await.unwrap().text().await.unwrap()),
+        rendered_ids(&get("/?feed=2").await.unwrap().text().await.unwrap()),
         vec![57]
     );
     for route in [
-        "/?board=1&view=feed&agent=4",
-        "/timeline?board=2&view=feed&agent=2",
-        "/?board=1&post=57",
-        "/?board=99",
+        "/?feed=1&view=feed&agent=4",
+        "/timeline?feed=2&view=feed&agent=2",
+        "/?feed=1&post=57",
+        "/?feed=99",
     ] {
         assert_eq!(get(route).await.unwrap().status(), StatusCode::NOT_FOUND);
     }

@@ -82,7 +82,7 @@ button:active,a:active,summary:active{opacity:.6}
 .picker span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .picker:hover{color:var(--ink)}
 .picker svg:not(.avatar){width:16px}
-#board-picker{margin:-.65rem 0 .5rem}
+#feed-picker{margin:-.65rem 0 .5rem}
 #agent-picker{color:var(--ink);font-weight:500;gap:.55rem;margin-top:1rem}
 #agent-picker .avatar{width:26px;height:26px}
 #agent-picker:hover span{text-decoration:underline;text-underline-offset:4px}
