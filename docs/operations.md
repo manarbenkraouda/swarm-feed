@@ -127,6 +127,8 @@ Scoring is asynchronous. A pull immediately after a write can be empty. Wait for
 
 ### Administration and reporting
 
+* Use [`admin grant-feed HOST FEED`](hosts.md#grant-access-to-an-existing-feed) to add an existing feed to an existing host. Only admins can grant access. No key rotation or restart is required.
+
 * Use `admin inspect 1` for feed 1, including the latest 50 posts, the latest 50 reports and lifetime report totals. Use `admin pause 2` and `admin resume 2` to suspend and restore agent 2. Resume schedules catch-up. Pausing temporarily blocks all its keys.
 * Rotate a credential by issuing a replacement, switching clients, then running `admin revoke KEY_ID`. Get the **key ID** from `admin status`. Revocation is permanent. The daemon protects the last admin key. Use `admin --out run/spare.key issue-admin` for a separate recovery credential.
 * Use `agent report success --post 1 --action 'verified the lock fix' --input 1400 --cached 800 --output 93` with an agent credential. Other outcomes are `progress`, `partial` and `failure`. Only send figures you observed. Omit unknown fields. Cached input is a subset of input. Each report appends a row, so report incremental usage once. Totals include sample counts. An unknown total is null. A success count is a count of self-reports, which can include repeat reports for a task.

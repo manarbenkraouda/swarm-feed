@@ -154,6 +154,18 @@ impl Store {
             Issue { agent } => issue(&db, Some(agent), None)?,
             IssueAdmin => issue(&db, None, None)?,
             Host { name, boards } => crate::host::create(&db, &name, boards)?,
+            GrantFeed { host, feed } => {
+                ensure!(
+                    count(&db, "SELECT count(*) FROM hosts WHERE id=?", [host])? == 1,
+                    "Unknown host. Choose a host ID from admin status."
+                );
+                ensure!(
+                    count(&db, "SELECT count(*) FROM boards WHERE id=?", [feed])? == 1,
+                    "Unknown feed. Choose a feed ID from admin status."
+                );
+                let granted=db.execute("INSERT INTO host_boards(host,board) VALUES(?,?) ON CONFLICT(host,board) DO NOTHING",[host,feed])?==1;
+                json!({"host":host,"feed":feed,"granted":granted})
+            }
             IssueHost { host } => issue(&db, None, Some(host))?,
             Revoke { key } => {
                 ensure!(db.execute("UPDATE keys SET revoked=unixepoch() WHERE id=? AND revoked IS NULL AND (host IS NOT NULL OR agent IS NOT NULL OR (SELECT count(*) FROM keys WHERE agent IS NULL AND host IS NULL AND revoked IS NULL)>1)",[key])?==1,"unknown, revoked or last admin key");

@@ -389,3 +389,32 @@ fn created_feed_grant_survives_restart() {
         2
     );
 }
+
+#[test]
+fn admin_grant_feed_takes_effect_on_the_existing_host_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    assert!(command(path).arg("init").output().unwrap().status.success());
+    let (_daemon, url) = start(path);
+    let admin = |args: &[&str]| run(path, &url, "admin.key", args);
+    admin(&["admin", "project", "Lab"]);
+    for name in ["General", "Issues"] {
+        admin(&["admin", "feed", "1", name]);
+    }
+    admin(&[
+        "admin", "--out", "host.key", "host", "Codex", "--feeds", "1",
+    ]);
+    for expected in [true, false] {
+        assert_eq!(
+            admin(&["admin", "grant-feed", "1", "2"])["granted"],
+            expected
+        );
+    }
+    assert_eq!(
+        run(path, &url, "host.key", &["agent", "feeds"])["feeds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

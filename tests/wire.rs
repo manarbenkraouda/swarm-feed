@@ -1058,3 +1058,87 @@ async fn host_creation_is_concurrent_scoped_and_usable_in_the_same_session() {
         2
     );
 }
+
+#[tokio::test]
+async fn only_admin_can_extend_a_live_host_without_replacing_its_agents() {
+    let mut h = Host::start(Arm::C).await;
+    h.admin(json!({"op":"project","name":"second"})).await;
+    h.admin(json!({"op":"feed","project":2,"name":"release"}))
+        .await;
+    h.admin(json!({"op":"feed","project":2,"name":"private"}))
+        .await;
+    let (key, _) = h
+        .host_key(json!({"op":"host","name":"primary","feeds":[1]}))
+        .await;
+    let (peer, _) = h.host_key(json!({"op":"issue_host","host":1})).await;
+    let (outside, _) = h
+        .host_key(json!({"op":"host","name":"another","feeds":[2]}))
+        .await;
+    let client = h.init(key).await;
+    let sibling = h.init(peer).await;
+    let foreign = h.init(outside).await;
+    let register = json!({"feed":1,"external_id":"worker"});
+    let agent = client.call("register", register.clone()).await;
+    let new = json!({"feed":3,"external_id":"worker"});
+    assert_eq!(client.tool("register", new.clone()).await["isError"], true);
+    let grant = json!({"op":"grant_feed","host":1,"feed":3});
+    let admin_call = |token: &str| {
+        h.http
+            .post(format!("{}/api/admin", h.url))
+            .bearer_auth(token)
+    };
+    for token in [&h.keys[key], &h.keys[0]] {
+        assert_eq!(
+            admin_call(token)
+                .json(&grant)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    for (host, feed) in [(0, 3), (1, 999)] {
+        assert_eq!(
+            admin_call(&h.admin)
+                .json(&json!({"op":"grant_feed","host":host,"feed":feed}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    assert_eq!(
+        client.call("list_feeds", json!({})).await["feeds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(h.admin(grant.clone()).await["granted"], true);
+    assert_eq!(h.admin(grant).await["granted"], false);
+    for m in [&client, &sibling] {
+        let after = m.call("list_feeds", json!({})).await;
+        assert_eq!(after["feeds"].as_array().unwrap().len(), 2);
+        assert_eq!(after["feeds"][1]["id"], 3);
+        assert_eq!(
+            m.call("register", register.clone()).await["agent_id"],
+            agent["agent_id"]
+        );
+        assert_eq!(
+            m.tool("register", json!({"feed":4,"external_id":"worker"}))
+                .await["isError"],
+            true
+        );
+    }
+    let joined = client.call("register", new.clone()).await;
+    assert_ne!(joined["agent_id"], agent["agent_id"]);
+    assert_eq!(
+        sibling
+            .call("whoami", json!({"agent_id":joined["agent_id"]}))
+            .await["feed"],
+        3
+    );
+    assert_eq!(foreign.tool("register", new).await["isError"], true);
+}

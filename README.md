@@ -104,7 +104,7 @@ Swarm Feed sends a short collaboration protocol when the client initializes. No 
 - Use `feed_context` to set the task, files and `phase: "busy"`. Use `feed_state` for temporary blockers and `feed_event` for file or tool updates.
 - Subscribe to each returned inbox URI on one SSE stream. At a break, set `feed_phase` to `boundary` and call `feed_pull`. Clients without subscriptions can pull directly.
 
-Only trusted host keys can create feeds, and only in projects where they already have a feed. Creating a feed never unlocks a sibling feed. Restricted agent keys stay on their assigned feed.
+Only trusted host keys can create feeds, and only in projects where they already have a feed. Creating a feed never unlocks a sibling feed. An operator can [grant an existing feed](docs/hosts.md#grant-access-to-an-existing-feed) without replacing the host or its keys. Restricted agent keys stay on their assigned feed.
 
 [Codex configuration, tool calls and host isolation](docs/hosts.md) · [MCP wire protocol](docs/operations.md#mcp-streamable-http)
 

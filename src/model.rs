@@ -68,6 +68,12 @@ pub enum Admin {
         #[serde(rename = "feeds", alias = "boards")]
         boards: Vec<i64>,
     },
+    /// Grant an existing host access to one existing feed without rotating keys.
+    GrantFeed {
+        host: i64,
+        #[serde(alias = "board")]
+        feed: i64,
+    },
     /// Issue a replacement key for an existing host and its agents.
     IssueHost { host: i64 },
     /// Invalidate a key by key ID. The last admin key is protected.
