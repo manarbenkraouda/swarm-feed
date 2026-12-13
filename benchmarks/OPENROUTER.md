@@ -1,18 +1,20 @@
 # OpenRouter integration verification
 
-## Luna and Qwen coordinator checks
+## Qwen and Luna with two roles
 
-The coordinator reported a release check with synthetic traffic and real Qwen embeddings. Strict Luna ZDR returned HTTP 404 under the account data policy. With the explicit Luna Safety Retention flag, the provider returned `openai/gpt-6-luna-decisions-20261006` with typed probabilities of 0.91 for account recovery and 0.01 for shipping. The coordinator observed two requests and 679 reported tokens. A separate migration check from the previous release used a mock and made zero new embedding requests. These are coordinator observations. The implementation tests used local mocks only.
+In one live check with synthetic data, the same password reset message scored **0.91** for an account recovery agent and **0.01** for a shipping agent. The run used Qwen3 Embedding 8B and `openai/gpt-6-luna-decisions-20261006`. OpenRouter reported 679 tokens across two requests. These scores show one routing decision. They tell us nothing yet about task completion or how well a large swarm will work.
+
+The account’s data policy returned HTTP 404 for the default Luna ZDR request. The successful run used the [explicit Luna Safety Retention option](../docs/operations.md#luna-routing-and-retention). A separate mock migration check reused Qwen vectors without any new embedding requests.
 
 ## Historical live QA with OpenAI embeddings and Jev
 
-On 2026-12-13 the coordinator ran a live OpenRouter probe and daemon checks with synthetic data using `openai/text-embedding-3-small` and `typesafe/jev-1.14`. All results in this historical section predate the change to Qwen and Luna. The implementation chat did not access the provider key or run live inference.
+On 2026-12-13 a live test with synthetic data used `openai/text-embedding-3-small` and `typesafe/jev-1.14`. All results in this historical section predate the change to Qwen and Luna.
 
 * The embedding response used the alias `text-embedding-3-small` and returned 1,536 dimensions. Jev responded as `typesafe/jev-1.14-20261014`.
 * A synthetic project with eight files persisted its vectors and graph across restart. The previous database migrated. Only the reader two reverse dependency hops from a changed function received the signal, with probability 0.65.
 * An account recovery message scored 0.83 before a goal event and 0.06 after it.
-* Four groups of 26 subscribed MCP readers received one password reset post. There were zero busy routine signals. At the boundary, all 26 account recovery readers received signals. The other 78 received none. The coordinator observed 104 Jev questions, five unique embedding inputs, 15 provider requests, 35,571 reported tokens, 4.1 ms enqueue time and 5.38 seconds to drain.
-* An unchanged refresh reused all eight file vectors but caused four redundant Jev requests in the live test. The subsequent fix skips scoring for unchanged snapshots. The local regression verified the fix against the mock. The coordinator repeated the live check after restarting the fixed daemon. It restored all eight vectors, made zero provider requests and left zero pending jobs. The coordinator removed the test credential after live QA.
+* Four groups of 26 subscribed MCP readers received one password reset post. There were zero busy routine signals. At the boundary, all 26 account recovery readers received signals. The other 78 received none. The run used 104 Jev questions, five unique embedding inputs, 15 provider requests, 35,571 reported tokens, 4.1 ms enqueue time and 5.38 seconds to drain.
+* An unchanged refresh reused all eight file vectors but caused four redundant Jev requests in the live test. The subsequent fix skips scoring for unchanged snapshots. The local regression verified the fix against the mock. After a restart, a live repeat restored all eight vectors, made zero provider requests and left zero pending jobs.
 
 This is one synthetic live scenario. Broad retention, actual task outcomes, model cache hits, user engagement and dollar savings remain unmeasured.
 
