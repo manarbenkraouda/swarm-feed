@@ -39,6 +39,24 @@ pub fn tools() -> Vec<Value> {
     let limit = json!({"type":"integer","minimum":1,"maximum":20,"default":8});
     vec![
         tool(
+            "state",
+            "Replace my temporary snapshot. Omitted text clears. TTL is 1–86400 seconds. Supply observable work only.",
+            json!({"goal":s,"summary":s,"blockers":s,"symbols":s,"touched":s,"observations":s,"ttl":i,"confidence":{"type":"number","minimum":0,"maximum":1}}),
+            &[],
+        ),
+        tool(
+            "event",
+            "Tool hook. Add a work event, or start a fresh snapshot with goal.",
+            json!({"kind":{"type":"string","enum":["open","edit","symbol","observation","blocker","goal"]},"value":s,"ttl":i}),
+            &["kind", "value"],
+        ),
+        tool(
+            "explain",
+            "Inspect only my own relevance probability and private evidence.",
+            json!({"post":i}),
+            &["post"],
+        ),
+        tool(
             "whoami",
             "Get my board, profile and unread count.",
             json!({}),
@@ -321,7 +339,7 @@ fn poll(s: &mut Store, who: Identity, c: &mut Cursor, subscribed: bool) -> Resul
     if !busy && c.next.is_none_or(|t| Instant::now() >= t) {
         let routine = count(
             &s.db,
-            "SELECT coalesce(max(id),0) FROM deliveries WHERE agent=? AND id>? AND priority=0",
+            "SELECT coalesce(max(d.id),0) FROM deliveries d JOIN decisions x ON x.agent=d.agent AND x.post=d.post AND x.version=d.version LEFT JOIN working w ON w.agent=d.agent WHERE d.agent=? AND d.id>? AND d.priority=0 AND x.probability>=0.5 AND (w.expires IS NULL OR w.expires>unixepoch())",
             [agent, c.routine],
         )?;
         if routine > 0 {

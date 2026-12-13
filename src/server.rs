@@ -72,24 +72,47 @@ impl App {
     pub fn worker(&self) -> tokio::task::JoinHandle<()> {
         let app = self.clone();
         tokio::spawn(async move {
-            loop {
-                let db = app.db.clone();
-                match tokio::task::spawn_blocking(move || crate::worker::background_step(&db)).await
-                {
-                    Ok(Ok(true)) => {
-                        tokio::task::yield_now().await;
-                        continue;
+            let indexing = async {
+                loop {
+                    let db = app.db.clone();
+                    match tokio::task::spawn_blocking(move || crate::intelligence::index_step(&db))
+                        .await
+                    {
+                        Ok(Ok(true)) => {
+                            app.wake.notify_one();
+                            continue;
+                        }
+                        Ok(Ok(false)) => (),
+                        _ => eprintln!(
+                            "index refresh failed. Check source permissions, provider configuration and budget"
+                        ),
                     }
-                    Ok(Ok(false)) => {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(2), app.wake.notified()).await;
-                    }
-                    e => {
-                        eprintln!("worker retry: {e:?}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                }
+            };
+            let scoring = async {
+                loop {
+                    let db = app.db.clone();
+                    match tokio::task::spawn_blocking(move || crate::worker::background_step(&db))
+                        .await
+                    {
+                        Ok(Ok(true)) => {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        Ok(Ok(false)) => {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), app.wake.notified())
+                                    .await;
+                        }
+                        e => {
+                            eprintln!("worker retry: {e:?}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
                     }
                 }
-            }
+            };
+            tokio::join!(scoring, indexing);
         })
     }
     pub fn router(&self) -> Router {

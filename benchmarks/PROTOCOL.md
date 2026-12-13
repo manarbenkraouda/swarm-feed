@@ -1,3 +1,5 @@
+> **Historical lexical baseline only, commit 343482a.** See [OpenRouter verification](OPENROUTER.md) for the current implementation.
+
 # Comparison protocol v1
 
 Run the same deterministic mixed engineering workload on fresh SQLite databases for A, B and C. Use 240 posts each at 15, 128 and 512 active agents. Use 12 posts per wave. The seed is 42, reset between arms. No tuning on these results.

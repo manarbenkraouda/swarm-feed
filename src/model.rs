@@ -23,6 +23,12 @@ impl Arm {
 pub enum Admin {
     /// List projects, boards, agents, key IDs and pending job count.
     Status,
+    /// Retry blocked scoring jobs after resolving the cause.
+    Retry,
+    /// Queue a refresh of the operator-approved repository for this project.
+    Refresh { project: i64 },
+    /// Show affected files and edges for a symbol or project-relative path.
+    Impact { project: i64, reference: String },
     /// Create a named project.
     Project { name: String },
     /// Add a board. Choose A for pull, B for broadcast or C for recommendations.
@@ -86,6 +92,21 @@ impl Outcome {
 #[derive(Debug, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// Replace my temporary work snapshot. Omitted text is cleared.
+    State {
+        #[command(flatten)]
+        #[serde(flatten)]
+        state: Working,
+    },
+    /// Apply a tool hook to my temporary context.
+    Event {
+        kind: EventKind,
+        value: String,
+        #[arg(long)]
+        ttl: Option<i64>,
+    },
+    /// Explain my latest decision for a post without disclosing other profiles.
+    Explain { post: i64 },
     /// Show my profile, board, delivery arm and unread count.
     Whoami,
     /// List active teammates and their roles.
@@ -155,4 +176,51 @@ pub enum Action {
 }
 fn eight() -> i64 {
     8
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum EventKind {
+    Open,
+    Edit,
+    Symbol,
+    Observation,
+    Blocker,
+    Goal,
+}
+
+#[derive(clap::Args, Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Working {
+    #[arg(long, default_value = "")]
+    pub goal: String,
+    #[arg(long, default_value = "")]
+    pub summary: String,
+    #[arg(long, default_value = "")]
+    pub blockers: String,
+    #[arg(long, default_value = "")]
+    pub symbols: String,
+    #[arg(long, default_value = "")]
+    pub touched: String,
+    #[arg(long, default_value = "")]
+    pub observations: String,
+
+    #[arg(long, default_value_t = 3600)]
+    pub ttl: i64,
+    #[arg(long, default_value_t = 1.0)]
+    pub confidence: f64,
+}
+impl Default for Working {
+    fn default() -> Self {
+        Self {
+            goal: String::new(),
+            summary: String::new(),
+            blockers: String::new(),
+            symbols: String::new(),
+            touched: String::new(),
+            observations: String::new(),
+            ttl: 3600,
+            confidence: 1.0,
+        }
+    }
 }

@@ -55,6 +55,20 @@ enum Command {
         bind: SocketAddr,
         #[arg(long)]
         origin: Option<String>,
+        #[arg(long, env = "OPENROUTER_API_KEY_FILE")]
+        openrouter_key_file: Option<PathBuf>,
+        #[arg(long,env="OPENROUTER_EMBEDDING_MODEL",default_value=swarmboard::provider::DEFAULT_EMBED)]
+        embedding_model: String,
+        #[arg(long,env="OPENROUTER_DECISION_MODEL",default_value=swarmboard::provider::JEV)]
+        decision_model: String,
+        #[arg(long, default_value_t = 2000)]
+        request_limit: u64,
+        /// Allow refresh for PROJECT_ID=/absolute/repository. Repeat for other projects.
+        #[arg(long)]
+        repo: Vec<String>,
+        /// Test only. Send a fixed dummy key to a loopback mock at IP:port.
+        #[arg(long)]
+        mock_openrouter: Option<SocketAddr>,
     },
     /// Manage projects, boards, agents and keys.
     Admin {
@@ -70,10 +84,12 @@ enum Command {
     },
     /// Subscribe to inbox notifications. Prints the SSE wire stream.
     Watch,
-    /// Run the synthetic comparison locally, with no network access.
+    /// Run the synthetic comparison against a loopback mock only.
     Bench {
         #[arg(long, value_delimiter = ',', default_value = "15,128")]
         sizes: Vec<usize>,
+        #[arg(long)]
+        mock_openrouter: SocketAddr,
         #[arg(long, default_value_t = 240)]
         posts: usize,
     },
@@ -202,9 +218,30 @@ async fn main() -> Result<()> {
             );
             return Ok(());
         }
-        Command::Serve { bind, origin } => {
+        Command::Serve {
+            bind,
+            origin,
+            openrouter_key_file,
+            embedding_model,
+            decision_model,
+            request_limit,
+            repo,
+            mock_openrouter,
+        } => {
+            use swarmboard::provider::*;
+            ensure!(decision_model == JEV, "only typesafe/jev-1.14 is supported");
+            let engine = if let Some(addr) = mock_openrouter {
+                Engine::mock(addr, &embedding_model, request_limit)?
+            } else {
+                Engine::production(
+                    openrouter_key_file.as_deref(),
+                    &embedding_model,
+                    request_limit,
+                )?
+            };
             ensure!(cli.db.is_file(), "run swarmboard init first");
-            let store = Store::open(&cli.db)?;
+            let mut store = Store::open(&cli.db)?;
+            store.configure(Some(std::sync::Arc::new(engine)), &repo)?;
             ensure!(
                 count(
                     &store.db,
@@ -222,7 +259,16 @@ async fn main() -> Result<()> {
             worker.abort();
             return Ok(());
         }
-        Command::Bench { sizes, posts } => return swarmboard::bench::run(&sizes, posts),
+        Command::Bench {
+            sizes,
+            posts,
+            mock_openrouter,
+        } => {
+            return tokio::task::spawn_blocking(move || {
+                swarmboard::bench::run(&sizes, posts, mock_openrouter)
+            })
+            .await?;
+        }
         _ => (),
     }
     let url = cli.url.trim_end_matches('/');

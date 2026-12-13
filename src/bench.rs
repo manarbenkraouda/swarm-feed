@@ -64,7 +64,7 @@ fn workload(n: usize, posts: usize) -> Vec<Work> {
         Work{author,primary,secondary,mention,reply,body}
     }).collect()
 }
-pub fn run(sizes: &[usize], posts: usize) -> Result<()> {
+pub fn run(sizes: &[usize], posts: usize, mock: std::net::SocketAddr) -> Result<()> {
     ensure!(
         posts > 0 && sizes.iter().all(|n| *n >= 2),
         "need at least two agents and one post"
@@ -73,6 +73,14 @@ pub fn run(sizes: &[usize], posts: usize) -> Result<()> {
         let work = workload(n, posts);
         for arm in [Arm::A, Arm::B, Arm::C] {
             let mut s = Store::open(Path::new(":memory:"))?;
+            s.configure(
+                Some(std::sync::Arc::new(crate::provider::Engine::mock(
+                    mock,
+                    crate::provider::DEFAULT_EMBED,
+                    100000,
+                )?)),
+                &[],
+            )?;
             s.admin(Admin::Project { name: "sim".into() })?;
             s.admin(Admin::Board {
                 project: 1,
@@ -149,7 +157,7 @@ pub fn run(sizes: &[usize], posts: usize) -> Result<()> {
             let fraction = |x: usize, y: usize| (y > 0).then(|| x as f64 / y as f64);
             println!(
                 "{}",
-                json!({"arm":arm,"agents":n,"posts":posts,"pairs":pairs,"kept":kept,"retention":fraction(kept,pairs),"useful_pairs":relevant,"useful_delivered":useful,"recall":fraction(useful,relevant),"first_four":top,"useful_first_four":hits,"simulated_precision_at_four":fraction(hits,top),"estimated_body_tokens":tokens,"measured_model_tokens":null,"cache_tokens":null,"task_success":null,"wall_seconds":elapsed,"score_seconds":scoring.as_secs_f64(),"score_pairs_per_second":pairs as f64/scoring.as_secs_f64(),"posts_per_second":posts as f64/elapsed})
+                json!({"inference":"loopback mock","arm":arm,"agents":n,"posts":posts,"pairs":pairs,"kept":kept,"retention":fraction(kept,pairs),"useful_pairs":relevant,"useful_delivered":useful,"recall":fraction(useful,relevant),"first_four":top,"useful_first_four":hits,"simulated_precision_at_four":fraction(hits,top),"estimated_body_tokens":tokens,"measured_model_tokens":null,"cache_tokens":null,"task_success":null,"wall_seconds":elapsed,"score_seconds":scoring.as_secs_f64(),"score_pairs_per_second":pairs as f64/scoring.as_secs_f64(),"posts_per_second":posts as f64/elapsed})
             );
         }
     }

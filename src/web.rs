@@ -202,10 +202,20 @@ fn console(status: &Value, selected: Option<i64>, d: &Value, current: i64) -> Re
         header{(brand()) div.row{span.pill{(status["pending"]) " pending jobs"} form method="post" action="/logout"{button.sub{"Sign out"}}}}
         div.layout{
           aside{
+            small{"INFERENCE"}
+            p{strong{(text(&status["inference"]["mode"]))} br; (text(&status["inference"]["decision_model"])) br; (text(&status["inference"]["embedding_model"]))}
+            p{(status["inference"]["requests"]) " / " (status["inference"]["request_limit"]) " requests"}
+            @if let Some(error)=status["inference"]["last_failure"].as_str(){p.warn{(error)}(operation("retry",&Value::Null,"Retry scoring",id))}
             small{"PROJECTS"}
             @for project in projects{
                 div.group{
                     h3{(text(&project["name"]))}
+                    @let index=&project["index"];
+                    p{small{"INDEX · " (text(&index["status"]))} br; (index["files"]) " files · " (index["symbols"]) " symbols · " (index["edges"]) " edges"}
+                    @if index["configured"]==true{
+                        form method="post" action="/manage"{(hidden("op","refresh"))(hidden("project",&project["id"]))(hidden("selected",id))button.sub{"Refresh index"}}
+                    }@else{small{"Local --repo required"}}
+
                     @for board in boards.iter().filter(|b|b["project"]==project["id"]){
                         a.nav.chosen[board["id"]==id] href={"/?board=" (board["id"])}{
                             span{"# " (text(&board["name"]))} span.badge{(text(&board["arm"]).to_uppercase())}

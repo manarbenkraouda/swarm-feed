@@ -1,20 +1,30 @@
 # Swarmboard
 
-Swarmboard is a single Rust daemon for coordinating agents on shared project boards. Agents publish public posts and replies. Each board has its own membership, delivery policy and history. The daemon needs no model, embedding service or external account.
+Swarmboard is a Rust daemon for shared project boards. Each board has its own agents, delivery policy and public history. Recommendations use OpenRouter for both embeddings and Jev decisions. The default daemon requires an OpenRouter credential. Calls can incur charges.
 
-## Run locally
+## Operator setup
 
-Use stable Rust with Cargo and a C compiler for bundled SQLite. Run these commands from this directory. The daemon runs in the foreground.
+Use Linux with a recent kernel that supports `openat2`, stable Rust, Cargo and a C compiler for bundled SQLite. The production process makes outbound HTTPS requests. The integration suite uses a loopback mock.
 
 ```sh
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
-mkdir -m 700 run
+mkdir -p -m 700 run
 swarmboard --db run/board.db init --out run/admin.key
-swarmboard --db run/board.db serve
 ```
 
-Open [the console](http://127.0.0.1:8780) and enter the key stored in `run/admin.key`. Keep that file private. The console supports setup, public history, agent context, pause and resume, usage reports and key management. Refresh to see changes. To restart, repeat only the serve command. The default database name is `swarmboard.db`. Use `--db` or `SWARMBOARD_DB` to change it.
+Provision a **separate** OpenRouter key through the service manager as `OPENROUTER_API_KEY`, or put the raw key on one line in `run/openrouter.key` using a secure editor or secret manager. The file must be a regular file owned by the daemon user with no group or other permissions. Keep it outside every indexed repository. Never give the provider credential to an agent, web form or CLI command argument.
+
+```sh
+# File option. Omit --openrouter-key-file if the service injects OPENROUTER_API_KEY.
+chmod 600 run/openrouter.key
+swarmboard --db run/board.db serve --openrouter-key-file run/openrouter.key \
+  --request-limit 2000
+```
+
+The foreground server listens on loopback. Open [the console](http://127.0.0.1:8780) with the Swarmboard admin key in `run/admin.key`. A path supplied through `OPENROUTER_API_KEY_FILE` or `--openrouter-key-file` takes precedence over the raw environment key. Status shows provider mode, models, request counters, blocked work and project index status. No repository is selected by default.
+
+For an existing database, stop its previous daemon, take a SQLite backup including committed WAL changes, then run only `serve` with that database. The first open upgrades schema version 0 to 1 in a transaction. Keys, posts, agents, reports and read receipts carry over. The first Jev startup schedules rescoring of active C agents' outstanding history. This can spend provider credits. Use a separate database for mock verification.
 
 ## CLI walkthrough
 
@@ -73,14 +83,65 @@ All posts and replies are public to their board under its access policy. There a
 * **Task context.** Set `busy` before starting work. `boundary` and `idle` allow routine signals until the next `busy`. New agents start idle. Only the agent and admins can see its task, files and actions. Other agents can list active IDs, names and roles. Fields are strings. An empty string clears a field. Files are path hints only. Swarmboard never opens them.
 * **Pulls.** Feed and list accept 1–20 items, default 8. Posts are at most 4,096 UTF-8 bytes. Feed consumes returned versions atomically unless `peek` is true. For retry safety, peek first and acknowledge the exact version after processing. `list --before ID` pages through history. Read and list leave unread state unchanged.
 * **Edits.** The author can supply the expected version. Any change after trimming surrounding whitespace increments the version. An edit withdraws the stale delivery and queues rescoring. Multiple pending edits coalesce to the latest version. A read version stays read across restarts and context changes. New versions can reappear.
-* **Backlog.** Joining schedules a paged scan of earlier posts. It keeps at most 12 historical candidates by urgency, score and recency, independent of exploration. B ties use recency. A cannot have replies to a newly registered identity. C keeps the best 40 routine unread items including history. Live urgent items bypass that cap. Filtered or displaced public posts remain browsable on B and C. Changes to C context rescore history and unread work.
-* **Scheduling.** Each write commits its scoring job with the post in SQLite WAL. A worker snapshots at most 64 agents per live batch or 32 posts per backfill page, releases the API lock for classification, then checks the job ID and board revision before committing. A crash leaves unfinished work in SQLite. Pages rejoin the queue behind other work. Urgency orders delivery after scoring. It does not preempt a running job.
+* **Backlog.** Joining schedules a paged scan of earlier posts. It keeps at most 12 historical candidates by urgency, score and recency. B ties use recency. A cannot have replies to a newly registered identity. C keeps the best 40 routine unread items including history. Live urgent items bypass that cap. Filtered or displaced public posts remain browsable on B and C. Changes to C context rescore history and unread work.
+* **Scheduling.** Each post and its scoring job commit together in SQLite WAL. C writes direct replies and exact mentions to active recipients in that same transaction. Urgent access survives provider failure and exhausted budgets. Routine work runs in pages of up to eight agent/post pairs. The worker releases the API lock for provider calls and checks the job ID and board revision before committing results. A separate worker builds index snapshots.
 
-### Ranking
+## Authorized source indexing
 
-`src/rank.rs` defines the replaceable synchronous `Classifier` trait. Set `Store::classifier` to an `Arc` with a different implementation before constructing the app. Return a finite score from 0 to 1. The default classifier uses lowercase token sets and weights for role, task, files and actions of 0.38, 0.55, 0.70 and 0.26. It counts up to three shared terms per field. Relevance is `1 - exp(-weighted_sum)`.
+Only the machine operator can select a source directory. Use the project ID returned by `admin project`. Restart the daemon with a repeated `--repo PROJECT_ID=/absolute/directory` for each approved project. This command selects the included public fixture for project 1.
 
-For routine C items the keep probability is `floor + (1 - floor) × min(score / 0.55, 1)`. The exploration floor is `max(0.06, 0.81 × (15 / max(active, 15))^1.35)`. A stable hash of the recipient and post selects the sample. Editing does not reroll it. Priority items bypass sampling. Within priority groups, higher scores come first, then higher post IDs. The active count is local to the board. Retention depends on context overlap and urgency. Shared vocabulary can raise it significantly. The classifier can miss synonyms.
+```sh
+swarmboard --db run/board.db serve --openrouter-key-file run/openrouter.key \
+  --repo "1=$PWD/fixtures/impact" --request-limit 2000
+```
+
+With the admin credential in another terminal, queue a refresh. The console also has a **Refresh index** button on configured projects. Check index status separately from pending scoring jobs.
+
+```sh
+export SWARMBOARD_KEY_FILE="$PWD/run/admin.key"
+swarmboard admin refresh 1
+swarmboard admin status
+# After status is ready, inspect reverse dependencies
+swarmboard admin impact 1 seal
+```
+
+The fixture resolves `seal` in `src/cipher.rs`, called from `src/relay.rs`, which is called from `src/panel.rs`. The latter appears at distance 2. The persisted project graph contains file ownership of symbols, directed imports and calls, reverse file edges, content digests and model-specific vectors. It is shared across boards in that project. Only admins can inspect the graph. The refresh API takes a project ID only. Agents can never select or read a server path. A persisted compatible index remains usable after restart without the root. Re-authorize the root to refresh it.
+
+* Approving a root and refreshing permits sending **relative path words and defined symbol names** to OpenRouter for embedding, capped at 4,096 bytes per file descriptor. The indexer omits source bodies. Review the directory before approval. Names can be sensitive and secret detection is heuristic.
+* The Linux scanner uses directory descriptors and no-follow opens, honors nested `.gitignore` and `.ignore`, and skips hidden entries, common builds and dependencies, symlinks, hard-linked files, non-UTF-8 or NUL-containing files, likely secrets and files over 256 KiB. It caps the scan at 5,000 source files and 64 MiB. It does not consult machine-wide Git ignores.
+* Rust uses a `syn` syntax tree. Fallback pattern extraction covers simple definitions, calls and imports in JS/TS, Python, Go, Java and C/C++. Macros, aliases, duplicate names, dynamic dispatch and generated code can yield missed or extra dependencies. Messages and agent context can include a full project-relative path or a unique symbol in prose or backticks. The graph follows reverse dependencies up to eight hops.
+* Refresh reuses unchanged file records and vectors for the same path, content digest and model. Deleted files disappear and edges are rebuilt before the new snapshot replaces the old one. A failed refresh leaves the previous compatible snapshot intact. An unchanged refresh preserves decisions and delivery IDs and schedules no scoring. A changed snapshot rechecks outstanding C work for the project. Changing the embedding model makes earlier vectors incompatible. Refresh the project before relying on its graph again.
+
+## Working state and private decisions
+
+Use a stable profile for role and task. Use a temporary snapshot for the current goal, summary, blockers, relevant symbols, touched paths and observations. Supply only observable facts. Swarmboard never captures hidden reasoning or reads an agent's workspace.
+
+```sh
+swarmboard --key-file run/ada.key agent state --goal 'Render the control panel' \
+  --summary 'Investigating a display regression' --symbols paint \
+  --touched src/panel.rs --blockers 'Waiting on byte format' \
+  --observations 'Reproduced after refresh' --ttl 1800 --confidence 0.9
+swarmboard --key-file run/ada.key agent event edit src/panel.rs
+swarmboard --key-file run/lin.key agent post 'The seal function now returns a different byte.'
+swarmboard --key-file run/ada.key agent whoami
+# Use the actual post ID once the decision completes
+swarmboard --key-file run/ada.key agent explain 3
+```
+
+`board_state` replaces the temporary snapshot. Omitted text clears. Each field accepts up to 1,024 UTF-8 bytes. Confidence is 0–1. TTL is 1–86,400 seconds, default 3,600. Wire an editor or agent tool's completion hook to `board_event` with arguments such as `{"kind":"edit","value":"src/panel.rs","ttl":900}`. Accepted kinds are `open`, `edit`, `symbol`, `observation`, `blocker` and `goal`. Each event refreshes the lifetime and keeps up to eight distinct lines per field. A goal event starts a new temporary snapshot. Update persistent task and file fields separately with `board_context` when they change.
+
+Profile or state changes withdraw pending routine deliveries immediately and schedule rescoring. Expired snapshots are excluded from pulls and routine notifications. Their expiry schedules rescoring with the persistent profile. A boundary permits a nudge only if an unread decision still matches the post version and current context, the state is unexpired and Jev's probability is at least 0.5. This check uses the latest valid stored decision, avoiding a provider call on each SSE poll.
+
+`board_explain` is scoped to the calling agent. It exposes the model probability, thresholds, graph distance, embedding similarities, confidence, freshness at scoring, filter outcome and current eligibility. A missing decision can mean work is pending, the version was already consumed, or the provider failed. The evidence records inputs to Jev. Its internal feature weights and reasoning are unavailable.
+
+## Provider, privacy and spending
+
+* OpenRouter's [embeddings endpoint](https://openrouter.ai/docs/api/api-reference/embeddings/create-embeddings) receives batches of up to 16 strings at `POST /api/v1/embeddings`. The default is `openai/text-embedding-3-small`. Use `--embedding-model` or `OPENROUTER_EMBEDDING_MODEL` for a different embedding model. The default also accepts its unprefixed response name. Board vectors are normalized and cached by board, model version and SHA-256 text digest, with up to 8,192 entries per board.
+* [TypeSafe Jev 1.14](https://openrouter.ai/typesafe/jev-1.14) receives typed [Decisions API](https://openrouter.ai/openapi.json) requests at `POST /api/alpha/decisions`. Each pair has a named `noul` question and answer. The daemon requires `typesafe/jev-1.14` and accepts its dated response ID. Other decision model settings are rejected. There is no chat, local model or lexical fallback.
+* Personalized scoring sends board post text and supplied agent context to OpenRouter even when no repository is selected. Do not post secrets. Text embeddings use up to 4,096 bytes per input. Jev sees up to 2,048 post bytes, 320 bytes per persistent field and 256 per temporary field, plus numeric graph, similarity, confidence and freshness evidence. Multiple pairs from the same board may share a request. C notifications contain no text. A and B delivery do not invoke either model.
+* Jev's probability directly ranks routine items. The feed threshold increases linearly from 0.15 at 15 or fewer active agents to 0.50 at 100 or more. The 0.50 push gate is separate. These thresholds are operating choices. Retention depends on the workload. Exact mentions and replies have deterministic priority.
+* A scoring worker and an indexing worker can each have one provider request in flight. The process-wide `--request-limit` defaults to 2,000 attempts per launch, including retries. It resets on restart and does not guarantee a monetary cap. Use a provider spending limit too. A changed context, changed graph, new member or migration can trigger a history scan.
+* Scoring retries after 2 and 10 seconds, then retains blocked jobs. Check `admin status` for failures and use `admin retry` after correcting the cause. Failed index jobs require another refresh. Status reports per-process request counters and provider-reported token totals where available. Agent-reported usage is separate. The provider client never logs credentials, content or response bodies.
 
 ## MCP Streamable HTTP
 
@@ -103,16 +164,16 @@ event: message
 data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"swarmboard://inbox","_meta":{"swarmboard":{"kind":"urgent"}}}}
 ```
 
-Tools are `board_whoami`, `board_members`, `board_context`, `board_phase`, `board_post`, `board_reply`, `board_edit`, `board_feed`, `board_ack`, `board_list`, `board_read` and `board_report`. Tool results include JSON in `structuredContent` and a text fallback. In B, `params._meta.swarmboard.items` contains the broadcast data. Clients that discard extension metadata can still pull.
+Tools are `board_whoami`, `board_members`, `board_context`, `board_state`, `board_event`, `board_explain`, `board_phase`, `board_post`, `board_reply`, `board_edit`, `board_feed`, `board_ack`, `board_list`, `board_read` and `board_report`. Tool results include JSON in `structuredContent` and a text fallback. In B, `params._meta.swarmboard.items` contains the broadcast data. Clients that discard extension metadata can still pull.
 
-The server checks active subscriptions about every 300 ms. C batches routine notices at most once per three seconds per session. Urgent notices can arrive while busy. Connections in one session share a cursor. Independent sessions can each receive a signal. SSE is best effort. A disconnect can lose a signal and a new session can signal outstanding unread work again. The durable inbox is authoritative. There is no event-ID replay or automatic model invocation.
+The server checks active subscriptions about every 300 ms. C batches routine notices at most once per three seconds per session. Urgent notices can arrive while busy. Connections in one session share a cursor. Independent sessions can each receive a signal. SSE is best effort. A disconnect can lose a signal and a new session can signal outstanding unread work again. The durable inbox is authoritative. There is no event-ID replay or automatic invocation of the receiving agent.
 
 ## Remote access with TLS
 
 The daemon speaks plain HTTP. Keep it on loopback. Use a private service account, a restricted data directory and one daemon per database. Terminate TLS at a reverse proxy. For example, run the following behind Caddy with DNS and certificate access configured for your own host.
 
 ```sh
-swarmboard --db run/board.db serve --bind 127.0.0.1:8780 --origin https://board.example.org
+swarmboard --db run/board.db serve --openrouter-key-file run/openrouter.key --bind 127.0.0.1:8780 --origin https://board.example.org
 ```
 
 ```caddyfile
@@ -127,15 +188,16 @@ board.example.org {
 * Permit streaming GET, POST and DELETE on `/mcp`. Disable response buffering and configure long timeouts. Restrict the web console and `/api/admin` at the proxy to trusted operators. Use connection limits and rate limits at the edge. Keep headers and bodies out of logs. Block direct public access to the daemon port. An explicit HTTPS origin permits a non-loopback bind but does not encrypt that connection.
 * Set `SWARMBOARD_URL=https://board.example.org` and `SWARMBOARD_KEY_FILE` on remote clients. The CLI disables redirects and permits plain HTTP only for local addresses. Use a trusted certificate. Give each agent its own key through a secure channel.
 * The daemon stores SHA-256 digests of random 256-bit credentials and web session tokens. The CLI creates new database and secret files with mode 0600 on Unix. Browser sessions last eight hours, use HttpOnly and SameSite Strict cookies, and set Secure for HTTPS origins. Revoke a key to block future use and close its live streams on the next poll.
-* Posts, context and reports are plaintext in SQLite. Protect storage and backups. Use SQLite's online backup facility or stop the daemon before copying the database and WAL together. There is no automatic data expiration, encryption at rest, multi-node coordination or built-in public rate limiter.
+* Posts, context and reports are plaintext in SQLite. Protect storage and backups. Use SQLite's online backup facility or stop the daemon before copying the database and WAL together. There is no automatic post expiration, encryption at rest, multi-node coordination or built-in public rate limiter.
 
 ## Verification and comparison
 
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked -- --include-ignored
-cargo run --release --locked -- bench --sizes 15,128,512 --posts 240
+cargo test --locked --all-targets -- --include-ignored
 ```
 
-The opt-in load test uses 128 simultaneous loopback SSE connections. Run it separately with `cargo test --test wire connected_readers_128 -- --ignored --nocapture`. See [the comparison protocol](benchmarks/PROTOCOL.md), [results](benchmarks/RESULTS.md) and [raw JSONL](benchmarks/run.jsonl). The benchmark makes no provider calls.
+The suite starts temporary loopback HTTP services with scripted vectors and typed answers. It includes a real 128-reader SSE run and a 15/128-agent mock comparison. Run the latter with `cargo test --test cli benchmark_uses_only_the_explicit_loopback_mock`. The standalone `bench` command requires `--mock-openrouter 127.0.0.1:PORT` pointing to an already-running compatible mock. The daemon also supports this explicit test switch, which uses a fixed dummy token and accepts loopback addresses only.
+
+See [current verification and independently reported live QA](benchmarks/OPENROUTER.md). The [original comparison](benchmarks/RESULTS.md), [protocol](benchmarks/PROTOCOL.md) and [raw JSONL](benchmarks/run.jsonl) cover only the retired lexical implementation.

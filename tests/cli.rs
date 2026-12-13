@@ -1,3 +1,4 @@
+mod common;
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader},
@@ -26,7 +27,13 @@ fn command(path: &Path) -> Command {
 fn start(path: &Path) -> (Daemon, String) {
     let mut daemon = Daemon(
         command(path)
-            .args(["serve", "--bind", "127.0.0.1:0"])
+            .args([
+                "serve",
+                "--mock-openrouter",
+                &common::shared().addr.to_string(),
+                "--bind",
+                "127.0.0.1:0",
+            ])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -111,4 +118,69 @@ fn cli_daemon_restarts_preserve_scope_unread_and_report() {
         40
     );
     assert_eq!(bob(&["agent", "feed"])["items"], serde_json::json!([]));
+}
+
+#[test]
+fn no_credentials_or_invalid_permissions_fail_before_listen() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let run = |args: &[&str]| {
+        command(path)
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("OPENROUTER_API_KEY_FILE")
+            .env_remove("OPENROUTER_DECISION_MODEL")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let absent = run(&["serve"]);
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("OPENROUTER_API_KEY"));
+    std::fs::write(path.join("test.key"), "sentinel-dummy").unwrap();
+    std::fs::set_permissions(
+        path.join("test.key"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let open = run(&["serve", "--openrouter-key-file", "test.key"]);
+    let err = String::from_utf8_lossy(&open.stderr);
+    assert!(!open.status.success() && err.contains("chmod 600") && !err.contains("sentinel-dummy"));
+    assert!(
+        !run(&["serve", "--mock-openrouter", "192.0.2.1:8080"])
+            .status
+            .success()
+    );
+}
+#[test]
+fn benchmark_uses_only_the_explicit_loopback_mock() {
+    let mock = common::Mock::new();
+    let dir = tempfile::tempdir().unwrap();
+    let out = command(dir.path())
+        .args([
+            "bench",
+            "--sizes",
+            "15,128",
+            "--posts",
+            "12",
+            "--mock-openrouter",
+            &mock.addr.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|v| v["inference"] == "loopback mock"));
+    assert_eq!(rows[5]["pairs"], 1524);
+    assert!(mock.count("decisions") > 0);
+    mock.verify();
 }

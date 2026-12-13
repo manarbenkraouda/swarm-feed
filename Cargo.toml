@@ -4,13 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ignore = "0.4"
+regex = "1"
+syn = {version="2",features=["full","visit"]}
+rustix = {version="1",features=["fs","process"]}
+postcard = {version="1",features=["alloc"],default-features=false}
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4.5", features = ["derive","env"] }
 futures-util = "0.3"
 maud = "0.27"
 rand = "0.9"
-reqwest = { version="0.12", default-features=false, features=["rustls-tls","json","stream"] }
+reqwest = { version="0.12", default-features=false, features=["rustls-tls","json","stream","blocking"] }
 rusqlite = { version="0.37", features=["bundled"] }
 serde = {version="1",features=["derive"]}
 serde_json = "1"

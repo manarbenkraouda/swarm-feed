@@ -1,12 +1,13 @@
+mod common;
 use serde_json::Value;
 use std::{
     path::Path,
     sync::{Arc, Barrier, Mutex},
 };
-use swarmboard::{model::*, rank::*, store::*, worker::*};
+use swarmboard::{model::*, store::*, worker::*};
 
 fn setup(path: &Path, arm: Arm) -> Store {
-    let mut s = Store::open(path).unwrap();
+    let mut s = common::open(path);
     s.bootstrap().unwrap();
     s.admin(Admin::Project { name: "lab".into() }).unwrap();
     s.admin(Admin::Board {
@@ -58,14 +59,14 @@ fn crash_reopen_preserves_jobs_versions_and_reads() {
         s.db.query_row("SELECT digest FROM keys WHERE agent=1", [], |r| r.get(0))
             .unwrap();
     assert_eq!(stored, hash(&key));
-    let p = post(&mut s, 3, "@ann version one");
+    let p = post(&mut s, 3, "version one");
     assert!(feed(&mut s, 1, true).is_empty());
     drop(s);
-    let mut s = Store::open(&path).unwrap();
+    let mut s = common::open(&path);
     assert_eq!(s.auth(&key).unwrap().agent, Some(1));
     drain(&mut s);
     drop(s);
-    let mut s = Store::open(&path).unwrap();
+    let mut s = common::open(&path);
     assert_eq!(feed(&mut s, 1, false).len(), 1);
     let edit = |body: &str| Action::Edit {
         post: p,
@@ -73,7 +74,7 @@ fn crash_reopen_preserves_jobs_versions_and_reads() {
         version: None,
     };
     assert_eq!(
-        s.action(3, edit("  @ann version one ")).unwrap()["changed"],
+        s.action(3, edit("  version one ")).unwrap()["changed"],
         false
     );
     assert!(!s.step().unwrap());
@@ -81,7 +82,7 @@ fn crash_reopen_preserves_jobs_versions_and_reads() {
     s.action(3, edit("@ann two")).unwrap();
     s.action(3, edit("@ann three")).unwrap();
     drop(s);
-    let mut s = Store::open(&path).unwrap();
+    let mut s = common::open(&path);
     drain(&mut s);
     let items = feed(&mut s, 1, true);
     assert_eq!(items.len(), 1);
@@ -105,7 +106,7 @@ fn crash_reopen_preserves_jobs_versions_and_reads() {
     )
     .unwrap();
     drop(s);
-    let mut s = Store::open(&path).unwrap();
+    let mut s = common::open(&path);
     s.action(
         1,
         Action::Context {
@@ -268,21 +269,13 @@ fn usage_keeps_unknowns_distinct_from_zero() {
     assert!(v["totals"]["output"].is_null());
 }
 
-struct Slow(Arc<Barrier>, std::sync::atomic::AtomicBool);
-impl Classifier for Slow {
-    fn relevance(&self, _: &Profile, _: &Document) -> f64 {
-        if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            self.0.wait();
-            self.0.wait();
-        }
-        1.
-    }
-}
 #[test]
 fn blocked_classifier_does_not_hold_lock_and_stale_result_is_discarded() {
     let mut s = setup(Path::new(":memory:"), Arm::C);
     let barrier = Arc::new(Barrier::new(2));
-    s.classifier = Arc::new(Slow(barrier.clone(), false.into()));
+    let mock = common::Mock::new();
+    *mock.script.barrier.lock().unwrap() = Some(barrier.clone());
+    s.configure(Some(mock.engine()), &[]).unwrap();
     post(&mut s, 3, "old");
     let shared = Arc::new(Mutex::new(s));
     let thread = shared.clone();

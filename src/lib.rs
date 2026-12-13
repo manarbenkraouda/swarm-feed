@@ -1,6 +1,9 @@
 pub mod bench;
+pub mod graph;
+pub mod intelligence;
 pub mod mcp;
 pub mod model;
+pub mod provider;
 pub mod rank;
 pub mod server;
 pub mod store;

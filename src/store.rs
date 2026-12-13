@@ -1,4 +1,4 @@
-use crate::{model::*, rank::*};
+use crate::{intelligence::*, model::*};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, Params, Row, params};
 use serde_json::{Value, json};
@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub struct Store {
     pub db: Connection,
-    pub classifier: std::sync::Arc<dyn Classifier>,
+    pub ai: Intelligence,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Identity {
@@ -65,12 +65,19 @@ fn issue(db: &Connection, agent: Option<i64>) -> Result<Value> {
 }
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(include_str!("schema.sql"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        match count(&tx, "PRAGMA user_version", [])? {
+            0 => tx.execute_batch(include_str!("migration1.sql"))?,
+            1 => (),
+            _ => bail!("unsupported database schema"),
+        }
+        tx.commit()?;
         Ok(Self {
             db,
-            classifier: std::sync::Arc::new(Lexical),
+            ai: Default::default(),
         })
     }
     pub fn bootstrap(&mut self) -> Result<String> {
@@ -92,7 +99,31 @@ impl Store {
         use Admin::*;
         let db = self.db.transaction()?;
         let out = match cmd {
-            Status => status(&db)?,
+            Status => {
+                let mut v = status(&db)?;
+                v["inference"] = self.ai.status(&db)?;
+                for p in v["projects"].as_array_mut().unwrap() {
+                    p["index"] = self.ai.project(&db, p["id"].as_i64().unwrap())?;
+                }
+                v
+            }
+            Retry => {
+                json!({"retried":db.execute("UPDATE jobs SET attempts=0,retry_after=0,failure=NULL WHERE attempts>0",[])?})
+            }
+            Refresh { project } => {
+                ensure!(
+                    self.ai.roots.contains_key(&project),
+                    "operator must configure --repo PROJECT_ID=/absolute/path"
+                );
+                ensure!(db.execute("INSERT INTO index_jobs(project,status) VALUES(?,'queued') ON CONFLICT(project) DO UPDATE SET status='queued',requested=unixepoch() WHERE status NOT IN ('queued','running')",[project])?==1,"refresh already in progress");
+                json!({"project":project,"status":"queued"})
+            }
+            Impact { project, reference } => self
+                .ai
+                .graphs
+                .get(&project)
+                .context("no current index")?
+                .describe(&reference),
             Inspect { board } => inspect(&db, board)?,
             Project { name } => {
                 label(&name)?;
@@ -150,13 +181,26 @@ impl Store {
     pub fn action(&mut self, agent: i64, cmd: Action) -> Result<Value> {
         let db = self.db.transaction()?;
         let (board,arm):(i64,String)=db.query_row("SELECT b.id,b.arm FROM agents a JOIN boards b ON b.id=a.board WHERE a.id=? AND active=1",[agent],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let out = act(&db, agent, board, &arm, cmd)?;
+        let out = match cmd {
+            Action::Explain { post } => explain(&db, agent, post, &self.ai)?,
+            Action::State { state } => set_state(&db, agent, board, &arm, state)?,
+            Action::Event { kind, value, ttl } => set_state(
+                &db,
+                agent,
+                board,
+                &arm,
+                event(&db, agent, kind, value, ttl)?,
+            )?,
+            other => act(&db, agent, board, &arm, other)?,
+        };
         db.commit()?;
         Ok(out)
     }
 }
 
-fn backfill(db: &Connection, board: i64, agent: i64) -> Result<()> {
+pub(crate) fn backfill(db: &Connection, board: i64, agent: i64) -> Result<()> {
+    db.execute("DELETE FROM deliveries WHERE agent=? AND priority=0 AND EXISTS(SELECT 1 FROM boards WHERE id=? AND arm='c')",[agent,board])?;
+    db.execute("DELETE FROM decisions WHERE agent=?", [agent])?;
     db.execute("DELETE FROM candidates WHERE agent=?", [agent])?;
     db.execute("DELETE FROM jobs WHERE agent=?", [agent])?;
     db.execute("INSERT INTO jobs(board,agent,ceiling) SELECT ?1,?2,max(id) FROM posts WHERE board=?1 HAVING count(*)>0",params![board,agent])?;
@@ -256,8 +300,9 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
         .context("post not found")
     };
     Ok(match cmd {
+        Explain { .. } | State { .. } | Event { .. } => unreachable!(),
         Whoami => {
-            json!({"agent":agent,"board":board,"arm":arm,"profile":members(db,board)?.into_iter().find(|m|m["id"]==agent)})
+            json!({"agent":agent,"board":board,"arm":arm,"working":working(db,agent)?.map(|(state,expires)|json!({"state":state,"expires":expires})),"profile":members(db,board)?.into_iter().find(|m|m["id"]==agent)})
         }
         Members => {
             json!({"agents":rows(db,"SELECT id,name,role FROM agents WHERE board=? AND active=1 ORDER BY id",[board],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?})))?})
@@ -335,6 +380,7 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
                     params![body.trim(), post],
                 )?;
                 db.execute("DELETE FROM deliveries WHERE post=?", [post])?;
+                db.execute("DELETE FROM decisions WHERE post=?", [post])?;
                 db.execute("DELETE FROM candidates WHERE post=?", [post])?;
                 enqueue(db, board, post)?;
             }
@@ -344,7 +390,7 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
             ensure!((1..=20).contains(&limit), "limit must be 1–20");
             let items = rows(
                 db,
-                "SELECT p.id,a.name,p.parent,p.body,p.version,p.updated,d.priority,d.score,d.historical FROM deliveries d JOIN posts p ON p.id=d.post JOIN agents a ON a.id=p.author WHERE d.agent=? AND p.board=? ORDER BY d.priority DESC,d.score DESC,d.post DESC LIMIT ?",
+                "SELECT p.id,a.name,p.parent,p.body,p.version,p.updated,d.priority,d.score,d.historical FROM deliveries d JOIN posts p ON p.id=d.post JOIN agents a ON a.id=p.author WHERE d.agent=? AND p.board=? AND (d.priority>0 OR NOT EXISTS(SELECT 1 FROM working w WHERE w.agent=d.agent AND w.expires<=unixepoch()) OR (SELECT arm FROM boards WHERE id=p.board)!='c') ORDER BY d.priority DESC,d.score DESC,d.post DESC LIMIT ?",
                 params![agent, board, limit],
                 |r| {
                     let mut row = post_row(r)?;
@@ -428,6 +474,18 @@ fn publish(
     Ok(json!({"id":post,"version":1}))
 }
 fn enqueue(db: &Connection, board: i64, post: i64) -> Result<()> {
+    // Urgent public messages are durable in the publishing transaction,
+    // independent of provider latency, failures, retries or exhausted budgets.
+    let (arm,author,parent,body,version):(String,i64,Option<i64>,String,i64)=db.query_row("SELECT b.arm,p.author,q.author,p.body,p.version FROM posts p JOIN boards b ON b.id=p.board LEFT JOIN posts q ON q.id=p.parent WHERE p.id=?",[post],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    if arm == "c" {
+        let d = crate::rank::Document::new(post, author, parent, version, &body);
+        if let Some(target) = parent.filter(|id| *id != author) {
+            db.execute("INSERT OR IGNORE INTO deliveries(agent,post,version,historical,priority,score) SELECT id,?,?,0,2,1.0 FROM agents WHERE board=? AND id=? AND active=1",[post,version,board,target])?;
+        }
+        for name in d.mentions {
+            db.execute("INSERT OR IGNORE INTO deliveries(agent,post,version,historical,priority,score) SELECT id,?,?,0,1,1.0 FROM agents WHERE board=? AND name=? AND id!=? AND active=1",params![post,version,board,name,author])?;
+        }
+    }
     db.execute("INSERT OR REPLACE INTO jobs(board,post,ceiling) SELECT ?1,?2,coalesce(max(id),0) FROM agents WHERE board=?1",params![board,post])?;
     Ok(())
 }

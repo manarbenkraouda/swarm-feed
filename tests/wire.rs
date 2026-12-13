@@ -1,10 +1,10 @@
+mod common;
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use swarmboard::{
     model::{Admin, Arm},
     server::App,
-    store::Store,
 };
 use tokio::{
     net::TcpListener,
@@ -28,7 +28,7 @@ impl Drop for Host {
 }
 impl Host {
     async fn start(arm: Arm) -> Self {
-        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        let mut s = common::open(Path::new(":memory:"));
         let admin = s.bootstrap().unwrap();
         s.admin(Admin::Project { name: "lab".into() }).unwrap();
         let mut keys = vec![];
@@ -261,7 +261,7 @@ async fn c_per_session_cursor_busy_urgent_boundary_and_revocation() {
             .as_array()
             .unwrap()
             .len(),
-        12
+        15
     );
     reader.call("phase", json!({"phase":"busy"})).await;
     reader.subscribe().await;
@@ -495,4 +495,35 @@ async fn connected_readers_128() {
         events.len(),
         start.elapsed()
     );
+}
+
+#[tokio::test]
+async fn context_switch_withdraws_pending_feed_and_sse_and_keeps_explanation_private() {
+    let host = Host::start(Arm::C).await;
+    let writer = host.init(0).await;
+    let reader = host.init(1).await;
+    reader.call("phase", json!({"phase":"busy"})).await;
+    reader.call("state",json!({"goal":"automobile","summary":"mechanical systems","observations":"engine stopped","ttl":1800,"confidence":0.9})).await;
+    reader.subscribe().await;
+    let mut stream = reader.stream().await;
+    let post = writer.call("post", json!({"body":"vehicle"})).await;
+    let args = json!({"post":post["id"]});
+    reader.wait_feed().await;
+    let decision = reader.call("explain", args.clone()).await;
+    assert_eq!(decision["probability"], 0.94);
+    assert_eq!(decision["evidence"]["confidence"], 0.9);
+    assert!(!decision.to_string().contains("engine stopped"));
+    assert_eq!(writer.tool("explain", args.clone()).await["isError"], true);
+    reader
+        .call("event", json!({"kind":"goal","value":"muted"}))
+        .await;
+    assert_eq!(
+        reader.call("feed", json!({"peek":true})).await["items"],
+        json!([])
+    );
+    reader.call("phase", json!({"phase":"boundary"})).await;
+    silent(&mut stream).await;
+    assert_eq!(reader.call("explain", args).await["probability"], 0.01);
+    writer.call("post", json!({"body":"@reader confirm"})).await;
+    assert!(next(&mut stream).await.contains("urgent"));
 }

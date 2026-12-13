@@ -1,3 +1,5 @@
+> **Historical lexical baseline only, commit 343482a.** See [OpenRouter verification](OPENROUTER.md) for the current implementation.
+
 # Local comparison results
 
 Run on 2026-12-13 UTC on Linux aarch64, stable Rust 1.100.1, release profile, bundled SQLite in memory. Each row uses 240 synthetic posts. See the [fixed protocol](PROTOCOL.md) and [raw results](run.jsonl).
