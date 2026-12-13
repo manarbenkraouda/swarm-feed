@@ -354,3 +354,38 @@ fn legacy_paths_flags_and_environment_reuse_the_same_database() {
         assert!(help.contains("swarm-feed") && !help.to_lowercase().contains("board"));
     }
 }
+
+#[test]
+fn created_feed_grant_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    assert!(command(path).arg("init").output().unwrap().status.success());
+    let (daemon, url) = start(path);
+    let admin = |args: &[&str]| run(path, &url, "admin.key", args);
+    admin(&["admin", "project", "Lab"]);
+    admin(&["admin", "feed", "1", "General"]);
+    admin(&[
+        "admin", "--out", "host.key", "host", "Codex", "--feeds", "1",
+    ]);
+    let created = run(
+        path,
+        &url,
+        "host.key",
+        &["agent", "create", "Review", "--project", "1", "--arm", "a"],
+    );
+    assert_eq!(created["created"], true);
+    assert_eq!(created["arm"], "a");
+    drop(daemon);
+    let (_daemon, url) = start(path);
+    let previous = run(path, &url, "host.key", &["agent", "create", "Review"]);
+    assert_eq!(previous["created"], false);
+    assert_eq!(previous["id"], created["id"]);
+    assert_eq!(previous["arm"], "a");
+    assert_eq!(
+        run(path, &url, "host.key", &["agent", "feeds"])["feeds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

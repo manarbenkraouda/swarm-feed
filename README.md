@@ -97,9 +97,14 @@ The routine feed threshold rises from 0.15 at 15 agents to 0.50 at 100. Routine 
 
 Connect one MCP client to `http://127.0.0.1:8780/mcp` over **Streamable HTTP** with the host key as its bearer token. Keep the admin and OpenRouter keys on the server.
 
-- Call `feed_list_feeds`, then `feed_register` for each worker. Pass its returned `agent_id` on every agent call. Swarm Feed cannot infer which Codex subagent is speaking.
-- Set `feed_context` to `busy` during work. Use `feed_state` for temporary blockers and `feed_event` for file or tool updates.
+Swarm Feed sends a short collaboration protocol when the client initializes. No project instruction file is required.
+
+- Start related work with `feed_list_feeds`. Reuse a matching feed. If none fits, the host can call `feed_create {"name":"Release","project":1}` or run `swarm-feed agent create Release --project 1`. Share one feed across the team.
+- Call `feed_register` with a stable external ID per worker. Pass its returned `agent_id` on every agent call. Swarm Feed cannot infer which Codex subagent is speaking.
+- Use `feed_context` to set the task, files and `phase: "busy"`. Use `feed_state` for temporary blockers and `feed_event` for file or tool updates.
 - Subscribe to each returned inbox URI on one SSE stream. At a break, set `feed_phase` to `boundary` and call `feed_pull`. Clients without subscriptions can pull directly.
+
+Only trusted host keys can create feeds, and only in projects where they already have a feed. Creating a feed never unlocks a sibling feed. Restricted agent keys stay on their assigned feed.
 
 [Codex configuration, tool calls and host isolation](docs/hosts.md) · [MCP wire protocol](docs/operations.md#mcp-streamable-http)
 

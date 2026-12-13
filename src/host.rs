@@ -1,8 +1,11 @@
 //! A host is the security boundary. Its agents are independent identities, not
 //! separate security principals. No session stores a currently selected agent.
-use crate::{model::Action, store::*};
+use crate::{
+    model::{Action, Arm},
+    store::*,
+};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 pub(crate) fn create(db: &Connection, name: &str, mut boards: Vec<i64>) -> Result<Value> {
@@ -115,6 +118,74 @@ fn discover(db: &Connection, host: i64) -> Result<Value> {
     }
     Ok(json!({"host":host,"feeds":boards}))
 }
+// A project is in scope only through a feed the host already holds.
+// Serialize the scope check, unique insert and grant, even across connections.
+fn create_feed(
+    db: &mut Connection,
+    who: Identity,
+    project: Option<i64>,
+    name: &str,
+    arm: Arm,
+) -> Result<Value> {
+    let host = who.host.context(
+        "feed_create requires a host key. Use your assigned feed or ask the host to create one.",
+    )?;
+    label(name)?;
+    let name = name.trim();
+    ensure!(
+        project.is_none_or(|id| id > 0),
+        "Use a positive project ID from feed_list_feeds."
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let projects = rows(
+        &tx,
+        "SELECT DISTINCT p.id, p.name FROM keys k
+         JOIN host_boards h ON h.host=k.host
+         JOIN boards b ON b.id=h.board JOIN projects p ON p.id=b.project
+         WHERE k.id=?1 AND k.host=?2 AND k.revoked IS NULL
+           AND (?3 IS NULL OR p.id=?3) LIMIT 2",
+        params![who.key, host, project],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    let (project, project_name) = match projects.as_slice() {
+        [one] => one,
+        [] => anyhow::bail!(
+            "Project unavailable. Choose a project from feed_list_feeds or ask an admin for access."
+        ),
+        _ => anyhow::bail!(
+            "Multiple projects available. Pass project with a numeric ID from feed_list_feeds."
+        ),
+    };
+    // A name collision must never grant the caller access to a pre-existing feed.
+    let inserted = tx
+        .query_row(
+            "INSERT INTO boards(project,name,arm) VALUES(?,?,?)
+         ON CONFLICT(project,name) DO NOTHING RETURNING id",
+            params![project, name, arm.code()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(id) = inserted {
+        tx.execute(
+            "INSERT INTO host_boards(host,board) VALUES(?,?)",
+            [host, id],
+        )?;
+    }
+    let (id, mode) = tx
+        .query_row(
+            "SELECT b.id,b.arm FROM boards b JOIN host_boards h ON h.board=b.id
+         WHERE h.host=? AND b.project=? AND b.name=?",
+            params![host, project, name],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .context("Feed name unavailable. Choose a different name or ask an admin for access.")?;
+    tx.commit()?;
+    Ok(
+        json!({"id":id,"feed":id,"name":name,"project":project,"project_name":project_name,"arm":mode,"created":inserted.is_some()}),
+    )
+}
+
 impl Store {
     pub(crate) fn scoped_action(
         &mut self,
@@ -126,6 +197,13 @@ impl Store {
             Action::Boards => {
                 ensure!(selected.is_none(), "feed_list_feeds takes no agent_id");
                 discover(&self.db, who.host.context("host key required")?)
+            }
+            Action::Create { name, project, arm } => {
+                ensure!(
+                    selected.is_none(),
+                    "Call feed_create with the host key and omit agent_id."
+                );
+                create_feed(&mut self.db, who, project, &name, arm)
             }
             Action::Register {
                 board,
@@ -142,7 +220,7 @@ impl Store {
                         "SELECT count(*) FROM host_boards WHERE host=? AND board=?",
                         [host, board]
                     )? == 1,
-                    "feed unavailable"
+                    "Feed unavailable. Choose a feed ID from feed_list_feeds."
                 );
                 ensure!(
                     !external_id.trim().is_empty()

@@ -303,7 +303,7 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
         .context("post not found")
     };
     Ok(match cmd {
-        Boards | Register { .. } => bail!("host credential required"),
+        Boards | Create { .. } | Register { .. } => bail!("host credential required"),
         Explain { .. } | State { .. } | Event { .. } => unreachable!(),
         Whoami => {
             json!({"agent":agent,"feed":board,"arm":arm,"working":working(db,agent)?.map(|(state,expires)|json!({"state":state,"expires":expires})),"profile":members(db,board)?.into_iter().find(|m|m["id"]==agent)})

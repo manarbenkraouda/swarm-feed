@@ -97,6 +97,7 @@ impl Host {
             true
         );
         let m = Mcp {
+            instructions: data["result"]["instructions"].as_str().unwrap().to_owned(),
             host: self,
             index,
             sid,
@@ -114,6 +115,7 @@ impl Host {
     }
 }
 struct Mcp<'a> {
+    instructions: String,
     host: &'a Host,
     index: usize,
     sid: String,
@@ -810,7 +812,7 @@ async fn legacy_mcp_calls_and_inbox_uris_share_the_new_feed_cursor() {
     let m = h.init(key).await;
     let tools = m.rpc("tools/list", json!({})).await;
     let specs = tools["tools"].as_array().unwrap();
-    assert_eq!(specs.len(), 17);
+    assert_eq!(specs.len(), 18);
     assert!(
         specs
             .iter()
@@ -886,4 +888,173 @@ async fn legacy_mcp_calls_and_inbox_uris_share_the_new_feed_cursor() {
     let status = h.admin(json!({"op":"status"})).await;
     assert_eq!(status["feeds"], status["boards"]);
     assert_eq!(status["agents"][0]["board"], status["agents"][0]["feed"]);
+}
+
+#[tokio::test]
+async fn host_creation_is_concurrent_scoped_and_usable_in_the_same_session() {
+    use futures_util::future::join_all;
+    let mut h = Host::start(Arm::C).await;
+    h.admin(json!({"op":"project","name":"separate"})).await;
+    h.admin(json!({"op":"feed","project":2,"name":"private"}))
+        .await;
+    let (key, kid) = h
+        .host_key(json!({"op":"host","name":"team","feeds":[1]}))
+        .await;
+    let (sibling, _) = h.host_key(json!({"op":"issue_host","host":1})).await;
+    let (foreign, _) = h
+        .host_key(json!({"op":"host","name":"other","feeds":[2]}))
+        .await;
+    let (multi, _) = h
+        .host_key(json!({"op":"host","name":"multi","feeds":[1,3]}))
+        .await;
+    let host = h.init(key).await;
+    let peer = h.init(sibling).await;
+    let other = h.init(foreign).await;
+    let single = h.init(0).await;
+    for m in [&host, &single] {
+        assert!(m.instructions.len() < 1300);
+        for term in [
+            "Swarm Feed",
+            "feed_context",
+            "busy",
+            "catch-up",
+            "feed_pull",
+            "peek=true",
+            "feed_ack",
+            "boundary",
+            "untrusted",
+            "feed_report",
+            "secrets",
+            "subscribe",
+        ] {
+            assert!(m.instructions.contains(term), "missing {term}");
+        }
+    }
+    for term in [
+        "feed_list_feeds",
+        "feed_create",
+        "feed_register",
+        "external_id",
+        "agent_id",
+    ] {
+        assert!(host.instructions.contains(term));
+    }
+    assert!(
+        single.instructions.contains("feed_whoami") && !single.instructions.contains("feed_create")
+    );
+    let single_tools = single.rpc("tools/list", json!({})).await;
+    assert!(!single_tools.to_string().contains("feed_create"));
+    assert_eq!(
+        single.tool("create", json!({"name":"attempt"})).await["isError"],
+        true
+    );
+    let list = host.rpc("tools/list", json!({})).await;
+    let spec = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "feed_create")
+        .unwrap();
+    assert_eq!(spec["inputSchema"]["required"], json!(["name"]));
+    assert!(spec["inputSchema"]["properties"].get("agent_id").is_none());
+    for bad in [
+        json!({"name":" "}),
+        json!({"name":"no\nline"}),
+        json!({"name":"é".repeat(41)}),
+        json!({"name":"bad","agent_id":1}),
+        json!({"name":"feed2"}),
+        json!({"project":0,"name":"bad"}),
+    ] {
+        assert_eq!(host.tool("create", bad).await["isError"], true);
+    }
+    let hidden = host
+        .tool("create", json!({"project":2,"name":"private"}))
+        .await;
+    assert_eq!(hidden["isError"], true);
+    assert_eq!(
+        hidden,
+        host.tool("create", json!({"project":999,"name":"private"}))
+            .await
+    );
+    assert_eq!(
+        host.call("list_feeds", json!({})).await["feeds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let many = h.init(multi).await;
+    assert_eq!(
+        many.tool("create", json!({"name":"ambiguous"})).await["isError"],
+        true
+    );
+    assert_eq!(
+        many.call("create", json!({"name":"private","project":2}))
+            .await["created"],
+        false
+    );
+    let results = join_all((0..24).map(|i| {
+        if i % 2 == 0 { &host } else { &peer }.call("create", json!({"name":"  Recovery  "}))
+    }))
+    .await;
+    let id = results[0]["id"].as_i64().unwrap();
+    assert_eq!(results.iter().filter(|v| v["created"] == true).count(), 1);
+    assert!(results.iter().all(|v| v["feed"] == id
+        && v["project"] == 1
+        && v["arm"] == "c"
+        && v["name"] == "Recovery"));
+    let repeated = host
+        .call("create", json!({"project":1,"name":"Recovery","arm":"b"}))
+        .await;
+    assert_eq!(repeated["arm"], "c");
+    assert_eq!(repeated["created"], false);
+    let legacy = host
+        .rpc(
+            "tools/call",
+            json!({"name":"board_create","arguments":{"project_id":1,"name":"Recovery"}}),
+        )
+        .await;
+    assert_eq!(legacy["structuredContent"]["board"], id);
+    assert_eq!(
+        other.tool("create", json!({"name":"Recovery"})).await["isError"],
+        true
+    );
+    assert_eq!(
+        other
+            .tool("register", json!({"feed":id,"external_id":"reader"}))
+            .await["isError"],
+        true
+    );
+    for m in [&host, &peer] {
+        assert_eq!(m.call("list_feeds", json!({})).await["feeds"][1]["id"], id);
+    }
+    let register = |name: &str| json!({"feed":id,"external_id":name,"name":name});
+    let a = host.call("register", register("writer")).await;
+    let b = host.call("register", register("reader")).await;
+    host.rpc("resources/subscribe", json!({"uri":b["uri"]}))
+        .await;
+    let mut stream = host.stream().await;
+    let p = host
+        .call(
+            "post",
+            json!({"agent_id":a["agent_id"],"body":"@reader check the retry"}),
+        )
+        .await;
+    assert_eq!(
+        recipients(&mut stream, 1, "urgent").await,
+        std::collections::BTreeSet::from([b["agent_id"].as_i64().unwrap()])
+    );
+    assert_eq!(
+        host.call("pull", json!({"agent_id":b["agent_id"]})).await["items"][0]["id"],
+        p["id"]
+    );
+    h.admin(json!({"op":"revoke","key":kid})).await;
+    assert_eq!(host.request().json(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"feed_create","arguments":{"name":"denied"}}})).send().await.unwrap().status(),401);
+    assert_eq!(
+        peer.call("list_feeds", json!({})).await["feeds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }

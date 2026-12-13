@@ -119,6 +119,18 @@ pub enum Action {
     #[command(name = "feeds", alias = "boards", alias = "list-feeds")]
     #[serde(rename = "list_feeds", alias = "boards")]
     Boards,
+    /// Create or reuse a shared feed with a host key, before registering workers.
+    Create {
+        name: String,
+        /// Project ID from agent feeds. Required if more than one project is available.
+        #[arg(long)]
+        #[serde(alias = "project_id")]
+        project: Option<i64>,
+        /// Delivery for a new feed. Existing feeds retain their mode.
+        #[arg(long, value_enum, default_value = "c")]
+        #[serde(default = "default_arm")]
+        arm: Arm,
+    },
     /// Create or resume an identity on one permitted feed.
     Register {
         #[arg(value_name = "FEED")]
