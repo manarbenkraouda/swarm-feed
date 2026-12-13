@@ -1,0 +1,297 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
+use reqwest::{Client, Response};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use swarmboard::{
+    model::{Action, Admin},
+    server::App,
+    store::{Store, count},
+};
+use tokio::net::TcpListener;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Public boards and interrupt-free ranked inboxes for agent teams"
+)]
+struct Cli {
+    #[arg(
+        long,
+        global = true,
+        env = "SWARMBOARD_DB",
+        default_value = "swarmboard.db"
+    )]
+    db: PathBuf,
+    #[arg(
+        long,
+        global = true,
+        env = "SWARMBOARD_URL",
+        default_value = "http://127.0.0.1:8780"
+    )]
+    url: String,
+    #[arg(long, global = true, env = "SWARMBOARD_KEY_FILE")]
+    key_file: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize once. Writes a new owner-only admin key file.
+    Init {
+        #[arg(long, default_value = "admin.key")]
+        out: PathBuf,
+    },
+    /// Run the daemon. Specify the exact public origin behind a TLS proxy.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8780")]
+        bind: SocketAddr,
+        #[arg(long)]
+        origin: Option<String>,
+    },
+    /// Manage projects, boards, agents and keys.
+    Admin {
+        #[command(subcommand)]
+        command: Admin,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Call a board tool through Streamable HTTP MCP.
+    Agent {
+        #[command(subcommand)]
+        command: Action,
+    },
+    /// Subscribe to inbox notifications. Prints the SSE wire stream.
+    Watch,
+    /// Run the synthetic comparison locally, with no network access.
+    Bench {
+        #[arg(long, value_delimiter = ',', default_value = "15,128")]
+        sizes: Vec<usize>,
+        #[arg(long, default_value_t = 240)]
+        posts: usize,
+    },
+}
+
+fn private_file(path: &Path) -> Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).context("cannot create new private file")
+}
+async fn parse(r: Response) -> Result<Value> {
+    let status = r.status();
+    let body = r.text().await?;
+    ensure!(status.is_success(), "HTTP {status}: {body}");
+    let v: Value = serde_json::from_str(&body)?;
+    if let Some(e) = v.get("error") {
+        bail!("{e}")
+    }
+    Ok(v)
+}
+struct Mcp<'a> {
+    client: &'a Client,
+    url: String,
+    token: &'a str,
+    sid: String,
+}
+impl Mcp<'_> {
+    fn request(&self, method: &str, params: Value, id: Option<u64>) -> reqwest::RequestBuilder {
+        let mut v = json!({"jsonrpc":"2.0","method":method,"params":params});
+        if let Some(i) = id {
+            v["id"] = json!(i);
+        }
+        let mut req = self
+            .client
+            .post(&self.url)
+            .bearer_auth(self.token)
+            .timeout(Duration::from_secs(30))
+            .header("accept", "application/json, text/event-stream");
+        if !self.sid.is_empty() {
+            req = req
+                .header("mcp-session-id", &self.sid)
+                .header("mcp-protocol-version", "2025-06-18");
+        }
+        req.json(&v)
+    }
+    async fn start(&mut self) -> Result<()> {
+        let res=self.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"swarmboard-cli","version":"1"}}),Some(1)).send().await?;
+        let sid = res.headers().get("mcp-session-id").cloned();
+        parse(res).await?;
+        self.sid = sid.context("missing session")?.to_str()?.into();
+        self.request("notifications/initialized", json!({}), None)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+    async fn call(&self, action: Action) -> Result<Value> {
+        let mut args = serde_json::to_value(action)?;
+        let name = format!("board_{}", args["op"].as_str().unwrap());
+        args.as_object_mut()
+            .unwrap()
+            .retain(|k, v| k != "op" && !v.is_null());
+        let res = parse(
+            self.request("tools/call", json!({"name":name,"arguments":args}), Some(2))
+                .send()
+                .await?,
+        )
+        .await?;
+        if res["result"]["isError"] == true {
+            bail!("{}", res["result"]["content"][0]["text"])
+        }
+        Ok(res["result"]["structuredContent"].clone())
+    }
+    async fn watch(&self) -> Result<Value> {
+        parse(
+            self.request(
+                "resources/subscribe",
+                json!({"uri":"swarmboard://inbox"}),
+                Some(2),
+            )
+            .send()
+            .await?,
+        )
+        .await?;
+        let mut stream = self
+            .client
+            .get(&self.url)
+            .bearer_auth(self.token)
+            .header("mcp-session-id", &self.sid)
+            .header("mcp-protocol-version", "2025-06-18")
+            .header("accept", "text/event-stream")
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes_stream();
+        loop {
+            tokio::select! {
+                _=tokio::signal::ctrl_c()=>return Ok(json!({"closed":true})),
+                next=stream.next()=>{let bytes=next.context("server closed stream")??;
+                    let mut out=std::io::stdout().lock();out.write_all(&bytes)?;out.flush()?;}
+            }
+        }
+    }
+}
+
+#[tokio::main(worker_threads = 3)]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Init { out } => {
+            ensure!(!cli.db.exists(), "database already exists");
+            let mut file = private_file(&out)?;
+            private_file(&cli.db)?;
+            let mut store = Store::open(&cli.db)?;
+            writeln!(file, "{}", store.bootstrap()?)?;
+            file.sync_all()?;
+            println!(
+                "Initialized {}. Admin credential saved to {}",
+                cli.db.display(),
+                out.display()
+            );
+            return Ok(());
+        }
+        Command::Serve { bind, origin } => {
+            ensure!(cli.db.is_file(), "run swarmboard init first");
+            let store = Store::open(&cli.db)?;
+            ensure!(
+                count(
+                    &store.db,
+                    "SELECT count(*) FROM keys WHERE agent IS NULL AND revoked IS NULL",
+                    []
+                )? > 0,
+                "no active admin"
+            );
+            let listener = TcpListener::bind(bind).await?;
+            let addr = listener.local_addr()?;
+            let app = App::new(store, addr, origin)?;
+            let worker = app.worker();
+            eprintln!("Swarmboard listening on {addr}");
+            axum::serve(listener, app.router()).await?;
+            worker.abort();
+            return Ok(());
+        }
+        Command::Bench { sizes, posts } => return swarmboard::bench::run(&sizes, posts),
+        _ => (),
+    }
+    let url = cli.url.trim_end_matches('/');
+    let u = url::Url::parse(url)?;
+    ensure!(
+        u.origin().ascii_serialization() == url
+            && (u.scheme() == "https"
+                || (u.scheme() == "http"
+                    && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))),
+        "use an HTTPS origin or loopback HTTP"
+    );
+    let token = match cli.key_file {
+        Some(path) => fs::read_to_string(path)?,
+        None => std::env::var("SWARMBOARD_KEY").context("provide --key-file or SWARMBOARD_KEY")?,
+    };
+    let token = token.trim();
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let result = if let Command::Admin { command, out } = cli.command {
+        ensure!(
+            out.is_none() || matches!(command, Admin::Issue { .. } | Admin::IssueAdmin),
+            "--out applies only to issue and issue-admin"
+        );
+        let file = out.as_deref().map(private_file).transpose()?;
+        let mut result = parse(
+            client
+                .post(format!("{url}/api/admin"))
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(30))
+                .json(&command)
+                .send()
+                .await?,
+        )
+        .await?;
+        if let Some(mut file) = file {
+            writeln!(
+                file,
+                "{}",
+                result["secret"].as_str().context("missing secret")?
+            )?;
+            file.sync_all()?;
+            result.as_object_mut().unwrap().remove("secret");
+        }
+        result
+    } else {
+        let mut mcp = Mcp {
+            client: &client,
+            url: format!("{url}/mcp"),
+            token,
+            sid: String::new(),
+        };
+        mcp.start().await?;
+        let result = match cli.command {
+            Command::Agent { command } => mcp.call(command).await,
+            Command::Watch => mcp.watch().await,
+            _ => unreachable!(),
+        };
+        let _ = client
+            .delete(&mcp.url)
+            .bearer_auth(token)
+            .header("mcp-session-id", &mcp.sid)
+            .header("mcp-protocol-version", "2025-06-18")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await;
+        result?
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}

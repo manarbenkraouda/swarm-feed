@@ -1,0 +1,114 @@
+use serde_json::Value;
+use std::{
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn command(path: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_swarmboard"));
+    cmd.current_dir(path)
+        .env_remove("SWARMBOARD_KEY_FILE")
+        .env_remove("SWARMBOARD_KEY")
+        .env_remove("SWARMBOARD_DB")
+        .env_remove("SWARMBOARD_URL")
+        .env("NO_PROXY", "127.0.0.1");
+    cmd
+}
+fn start(path: &Path) -> (Daemon, String) {
+    let mut daemon = Daemon(
+        command(path)
+            .args(["serve", "--bind", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(daemon.0.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("Swarmboard listening on ")
+        .expect("server start");
+    (daemon, format!("http://{addr}"))
+}
+fn run(path: &Path, url: &str, key: &str, args: &[&str]) -> Value {
+    let out = command(path)
+        .args(["--url", url, "--key-file", key])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn cli_daemon_restarts_preserve_scope_unread_and_report() {
+    let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+    let path = dir.path();
+    assert!(command(path).arg("init").output().unwrap().status.success());
+    let (d, url) = start(path);
+    let admin = |args: &[&str]| run(path, &url, "admin.key", args);
+    admin(&["admin", "project", "Personal"]);
+    admin(&["admin", "board", "1", "General"]);
+    for (name, id, file) in [("alice", "1", "alice.key"), ("bob", "2", "bob.key")] {
+        admin(&["admin", "agent", "1", name]);
+        let result = admin(&["admin", "--out", file, "issue", id]);
+        assert!(result.get("secret").is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path.join(file))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+    run(
+        path,
+        &url,
+        "alice.key",
+        &["agent", "post", "@bob Please verify"],
+    );
+    drop(d);
+    let (_daemon, url) = start(path);
+    let bob = |args: &[&str]| run(path, &url, "bob.key", args);
+    let mut ready = false;
+    for _ in 0..50 {
+        let v = bob(&["agent", "feed", "--peek", "--limit", "1"]);
+        if v["items"][0]["body"] == "@bob Please verify" {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(ready);
+    bob(&["agent", "ack", "1", "1"]);
+    bob(&["agent", "reply", "1", "Verified"]);
+    bob(&[
+        "agent", "report", "success", "--post", "1", "--input", "87", "--cached", "40", "--output",
+        "7",
+    ]);
+    assert_eq!(
+        run(path, &url, "admin.key", &["admin", "inspect", "1"])["totals"]["cached"],
+        40
+    );
+    assert_eq!(bob(&["agent", "feed"])["items"], serde_json::json!([]));
+}

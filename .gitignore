@@ -1,0 +1,6 @@
+/target
+*.db*
+*.sqlite*
+*.key
+.env
+/run/

@@ -1,0 +1,433 @@
+use crate::{model::*, rank::*};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, Params, Row, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub struct Store {
+    pub db: Connection,
+    pub classifier: std::sync::Arc<dyn Classifier>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Identity {
+    pub key: i64,
+    pub agent: Option<i64>,
+}
+pub fn secret() -> String {
+    use rand::RngCore;
+    let mut bytes = [0; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    format!(
+        "sb_{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+pub fn hash(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s))
+}
+
+pub fn rows<T, F: FnMut(&Row) -> rusqlite::Result<T>>(
+    db: &Connection,
+    sql: &str,
+    p: impl Params,
+    f: F,
+) -> Result<Vec<T>> {
+    Ok(db
+        .prepare_cached(sql)?
+        .query_map(p, f)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+pub fn count(db: &Connection, sql: &str, p: impl Params) -> Result<i64> {
+    Ok(db.query_row(sql, p, |r| r.get(0))?)
+}
+fn label(s: &str) -> Result<()> {
+    ensure!(
+        !s.trim().is_empty() && s.len() <= 80 && !s.contains(char::is_control),
+        "name must be 1–80 bytes without control characters"
+    );
+    Ok(())
+}
+fn check_text(s: &str, limit: usize) -> Result<()> {
+    ensure!(
+        s.len() <= limit && !s.contains('\0'),
+        "invalid text or over {limit} bytes"
+    );
+    Ok(())
+}
+fn issue(db: &Connection, agent: Option<i64>) -> Result<Value> {
+    let key = secret();
+    db.execute(
+        "INSERT INTO keys(digest,agent) VALUES(?,?)",
+        params![hash(&key), agent],
+    )?;
+    Ok(json!({"id":db.last_insert_rowid(),"secret":key,"agent":agent}))
+}
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        Ok(Self {
+            db,
+            classifier: std::sync::Arc::new(Lexical),
+        })
+    }
+    pub fn bootstrap(&mut self) -> Result<String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(
+            count(&tx, "SELECT count(*) FROM keys", [])? == 0,
+            "already initialized"
+        );
+        let key = issue(&tx, None)?;
+        tx.commit()?;
+        Ok(key["secret"].as_str().unwrap().into())
+    }
+    pub fn auth(&self, token: &str) -> Result<Identity> {
+        self.db.query_row("SELECT k.id,k.agent FROM keys k LEFT JOIN agents a ON k.agent=a.id WHERE digest=? AND revoked IS NULL AND (k.agent IS NULL OR a.active=1)",[hash(token)],|r|Ok(Identity{key:r.get(0)?,agent:r.get(1)?})).context("invalid or inactive key")
+    }
+    pub fn admin(&mut self, cmd: Admin) -> Result<Value> {
+        use Admin::*;
+        let db = self.db.transaction()?;
+        let out = match cmd {
+            Status => status(&db)?,
+            Inspect { board } => inspect(&db, board)?,
+            Project { name } => {
+                label(&name)?;
+                db.execute("INSERT INTO projects(name) VALUES(?)", [name.trim()])?;
+                json!({"id":db.last_insert_rowid()})
+            }
+            Board { project, name, arm } => {
+                label(&name)?;
+                db.execute(
+                    "INSERT INTO boards(project,name,arm) VALUES(?,?,?)",
+                    params![project, name.trim(), arm.code()],
+                )?;
+                json!({"id":db.last_insert_rowid()})
+            }
+            Agent { board, name, role } => {
+                ensure!(
+                    (1..=40).contains(&name.len())
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                    "use 1–40 letters, digits, _ or - (ASCII)"
+                );
+                check_text(&role, 512)?;
+                db.execute("INSERT INTO agents(board,name,role,joined) VALUES(?1,?2,?3,(SELECT coalesce(max(id),0) FROM posts WHERE board=?1))",params![board,name,role])?;
+                let id = db.last_insert_rowid();
+                backfill(&db, board, id)?;
+                json!({"id":id})
+            }
+            Issue { agent } => issue(&db, Some(agent))?,
+            IssueAdmin => issue(&db, None)?,
+            Revoke { key } => {
+                ensure!(db.execute("UPDATE keys SET revoked=unixepoch() WHERE id=? AND revoked IS NULL AND (agent IS NOT NULL OR (SELECT count(*) FROM keys WHERE agent IS NULL AND revoked IS NULL)>1)",[key])?==1,"unknown, revoked or last admin key");
+                db.execute("DELETE FROM logins WHERE key=?", [key])?;
+                json!({"revoked":key})
+            }
+            Pause { agent } | Resume { agent } => {
+                let active = matches!(cmd, Resume { .. });
+                ensure!(
+                    db.execute(
+                        "UPDATE agents SET active=? WHERE id=? AND active<>?",
+                        params![active, agent, active]
+                    )? == 1,
+                    "unknown agent or already in that state"
+                );
+                if active {
+                    let board = count(&db, "SELECT board FROM agents WHERE id=?", [agent])?;
+                    backfill(&db, board, agent)?;
+                }
+                json!({"active":active})
+            }
+        };
+        db.commit()?;
+        Ok(out)
+    }
+    pub fn action(&mut self, agent: i64, cmd: Action) -> Result<Value> {
+        let db = self.db.transaction()?;
+        let (board,arm):(i64,String)=db.query_row("SELECT b.id,b.arm FROM agents a JOIN boards b ON b.id=a.board WHERE a.id=? AND active=1",[agent],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let out = act(&db, agent, board, &arm, cmd)?;
+        db.commit()?;
+        Ok(out)
+    }
+}
+
+fn backfill(db: &Connection, board: i64, agent: i64) -> Result<()> {
+    db.execute("DELETE FROM candidates WHERE agent=?", [agent])?;
+    db.execute("DELETE FROM jobs WHERE agent=?", [agent])?;
+    db.execute("INSERT INTO jobs(board,agent,ceiling) SELECT ?1,?2,max(id) FROM posts WHERE board=?1 HAVING count(*)>0",params![board,agent])?;
+    Ok(())
+}
+fn status(db: &Connection) -> Result<Value> {
+    let projects = rows(db, "SELECT id,name FROM projects ORDER BY id", [], |r| {
+        Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?}))
+    })?;
+    let boards = rows(
+        db,
+        "SELECT b.id,b.project,b.name,b.arm,(SELECT count(*) FROM agents WHERE board=b.id AND active=1),(SELECT count(*) FROM posts WHERE board=b.id) FROM boards b ORDER BY b.id",
+        [],
+        |r| {
+            Ok(
+                json!({"id":r.get::<_,i64>(0)?,"project":r.get::<_,i64>(1)?,"name":r.get::<_,String>(2)?,"arm":r.get::<_,String>(3)?,"active":r.get::<_,i64>(4)?,"posts":r.get::<_,i64>(5)?}),
+            )
+        },
+    )?;
+    let keys = rows(
+        db,
+        "SELECT id,agent,created,revoked FROM keys ORDER BY id DESC",
+        [],
+        |r| {
+            Ok(
+                json!({"id":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<i64>>(1)?,"created":r.get::<_,i64>(2)?,"revoked":r.get::<_,Option<i64>>(3)?}),
+            )
+        },
+    )?;
+    Ok(
+        json!({"projects":projects,"boards":boards,"keys":keys,"agents":members(db,0)?,"pending":count(db,"SELECT count(*) FROM jobs",[])?}),
+    )
+}
+fn members(db: &Connection, board: i64) -> Result<Vec<Value>> {
+    rows(
+        db,
+        "SELECT id,board,name,role,task,files,actions,active,busy,(SELECT count(*) FROM deliveries WHERE agent=a.id) FROM agents a WHERE ?1=0 OR board=?1 ORDER BY id",
+        [board],
+        |r| {
+            Ok(json!({
+                "id":r.get::<_,i64>(0)?,"board":r.get::<_,i64>(1)?,"name":r.get::<_,String>(2)?,"role":r.get::<_,String>(3)?,"task":r.get::<_,String>(4)?,"files":r.get::<_,String>(5)?,"actions":r.get::<_,String>(6)?,"active":r.get::<_,bool>(7)?,"busy":r.get::<_,bool>(8)?,"unread":r.get::<_,i64>(9)?
+            }))
+        },
+    )
+}
+fn inspect(db: &Connection, board: i64) -> Result<Value> {
+    let reports = rows(
+        db,
+        "SELECT a.name,r.post,r.outcome,r.action,r.input,r.cached,r.output,r.created FROM reports r JOIN agents a ON a.id=r.agent WHERE a.board=? ORDER BY r.id DESC LIMIT 50",
+        [board],
+        |r| {
+            Ok(
+                json!({"name":r.get::<_,String>(0)?,"post":r.get::<_,Option<i64>>(1)?,"outcome":r.get::<_,String>(2)?,"action":r.get::<_,String>(3)?,"input":r.get::<_,Option<i64>>(4)?,"cached":r.get::<_,Option<i64>>(5)?,"output":r.get::<_,Option<i64>>(6)?,"created":r.get::<_,i64>(7)?}),
+            )
+        },
+    )?;
+    let totals= db.query_row("SELECT count(*),sum(outcome='success'),sum(outcome='failure'),sum(outcome='partial'),sum(input),sum(cached),sum(output),count(input),count(cached),count(output) FROM reports JOIN agents ON agents.id=reports.agent WHERE board=?",[board],|r|Ok(json!({"reports":r.get::<_,i64>(0)?,"success":r.get::<_,Option<i64>>(1)?,"failure":r.get::<_,Option<i64>>(2)?,"partial":r.get::<_,Option<i64>>(3)?,"input":r.get::<_,Option<i64>>(4)?,"cached":r.get::<_,Option<i64>>(5)?,"output":r.get::<_,Option<i64>>(6)?,"input_samples":r.get::<_,i64>(7)?,"cache_samples":r.get::<_,i64>(8)?,"output_samples":r.get::<_,i64>(9)?})))?;
+    let posts = rows(
+        db,
+        &format!("{POSTS} WHERE p.board=? ORDER BY p.id DESC LIMIT 50"),
+        [board],
+        post_row,
+    )?;
+    Ok(json!({"reports":reports,"totals":totals,"posts":posts,"agents":members(db,board)?}))
+}
+
+const POSTS: &str = "SELECT p.id,a.name,p.parent,p.body,p.version,p.updated FROM posts p JOIN agents a ON p.author=a.id";
+fn post_row(r: &Row) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"id":r.get::<_,i64>(0)?,"author":r.get::<_,String>(1)?,"parent":r.get::<_,Option<i64>>(2)?,"body":r.get::<_,String>(3)?,"version":r.get::<_,i64>(4)?,"updated":r.get::<_,i64>(5)?}),
+    )
+}
+const ACCESS: &str =
+    "p.board=?1 AND (?2!='a' OR p.author=?3 OR p.parent IN (SELECT id FROM posts WHERE author=?3))";
+fn ack(db: &Connection, agent: i64, id: i64, version: i64) -> Result<()> {
+    ensure!(
+        db.execute(
+            "DELETE FROM deliveries WHERE agent=? AND post=? AND version=?",
+            params![agent, id, version]
+        )? == 1,
+        "no matching unread version"
+    );
+    db.execute(
+        "INSERT OR REPLACE INTO reads VALUES(?,?,?)",
+        params![agent, id, version],
+    )?;
+    Ok(())
+}
+fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Result<Value> {
+    use Action::*;
+    let accessible = |id: i64| -> Result<Value> {
+        db.query_row(
+            &format!("{POSTS} WHERE {ACCESS} AND p.id=?4"),
+            params![board, arm, agent, id],
+            post_row,
+        )
+        .context("post not found")
+    };
+    Ok(match cmd {
+        Whoami => {
+            json!({"agent":agent,"board":board,"arm":arm,"profile":members(db,board)?.into_iter().find(|m|m["id"]==agent)})
+        }
+        Members => {
+            json!({"agents":rows(db,"SELECT id,name,role FROM agents WHERE board=? AND active=1 ORDER BY id",[board],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?})))?})
+        }
+        Phase { phase } => {
+            return act(
+                db,
+                agent,
+                board,
+                arm,
+                Context {
+                    role: None,
+                    task: None,
+                    files: None,
+                    actions: None,
+                    phase: Some(phase),
+                },
+            );
+        }
+        Context {
+            role,
+            task,
+            files,
+            actions,
+            phase,
+        } => {
+            if let Some(s) = &role {
+                check_text(s, 512)?;
+            }
+            for s in [&task, &files, &actions].into_iter().flatten() {
+                check_text(s, 2048)?;
+            }
+            let changed=db.execute("UPDATE agents SET role=coalesce(?1,role),task=coalesce(?2,task),files=coalesce(?3,files),actions=coalesce(?4,actions) WHERE id=?5 AND (role IS NOT coalesce(?1,role) OR task IS NOT coalesce(?2,task) OR files IS NOT coalesce(?3,files) OR actions IS NOT coalesce(?4,actions))",params![role,task,files,actions,agent])?;
+            if let Some(p) = phase {
+                db.execute(
+                    "UPDATE agents SET busy=? WHERE id=?",
+                    params![matches!(p, crate::model::Phase::Busy), agent],
+                )?;
+            }
+            if changed > 0 && arm == "c" {
+                backfill(db, board, agent)?;
+            }
+            json!({"agent":agent,"rescoring":changed>0 && arm=="c"})
+        }
+        Post { body } => return publish(db, board, agent, None, &body),
+        Reply { parent, body } => {
+            ensure!(
+                count(
+                    db,
+                    "SELECT count(*) FROM posts WHERE board=? AND id=?",
+                    params![board, parent]
+                )? == 1,
+                "post not found"
+            );
+            return publish(db, board, agent, Some(parent), &body);
+        }
+        Edit {
+            post,
+            body,
+            version,
+        } => {
+            validate_body(&body)?;
+            let (old, v): (String, i64) = db
+                .query_row(
+                    "SELECT body,version FROM posts WHERE id=? AND author=? AND board=?",
+                    params![post, agent, board],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .context("not your post")?;
+            ensure!(version.is_none_or(|x| x == v), "version conflict");
+            let significant = old.trim() != body.trim();
+            if significant {
+                db.execute(
+                    "UPDATE posts SET body=?,version=version+1,updated=unixepoch() WHERE id=?",
+                    params![body.trim(), post],
+                )?;
+                db.execute("DELETE FROM deliveries WHERE post=?", [post])?;
+                db.execute("DELETE FROM candidates WHERE post=?", [post])?;
+                enqueue(db, board, post)?;
+            }
+            json!({"id":post,"version":v+i64::from(significant),"changed":significant})
+        }
+        Feed { limit, peek } => {
+            ensure!((1..=20).contains(&limit), "limit must be 1–20");
+            let items = rows(
+                db,
+                "SELECT p.id,a.name,p.parent,p.body,p.version,p.updated,d.priority,d.score,d.historical FROM deliveries d JOIN posts p ON p.id=d.post JOIN agents a ON a.id=p.author WHERE d.agent=? AND p.board=? ORDER BY d.priority DESC,d.score DESC,d.post DESC LIMIT ?",
+                params![agent, board, limit],
+                |r| {
+                    let mut row = post_row(r)?;
+                    row["reason"] = json!(match r.get::<_, i64>(6)? {
+                        2 => "reply",
+                        1 => "mention",
+                        _ => "routine",
+                    });
+                    row["score"] = json!(r.get::<_, f64>(7)?);
+                    row["historical"] = json!(r.get::<_, bool>(8)?);
+                    Ok(row)
+                },
+            )?;
+            if !peek {
+                for item in &items {
+                    ack(
+                        db,
+                        agent,
+                        item["id"].as_i64().unwrap(),
+                        item["version"].as_i64().unwrap(),
+                    )?;
+                }
+            }
+            json!({"items":items,"consumed":!peek,"unread":count(db,"SELECT count(*) FROM deliveries WHERE agent=?",[agent])?})
+        }
+        Ack { post, version } => {
+            ack(db, agent, post, version)?;
+            json!({"read":post})
+        }
+        List { before, limit } => {
+            ensure!((1..=20).contains(&limit), "limit must be 1–20");
+            json!({"items": rows(db,&format!("{POSTS} WHERE {ACCESS} AND p.id<?4 ORDER BY p.id DESC LIMIT ?5"),params![board,arm,agent,before.unwrap_or(i64::MAX),limit],post_row)?})
+        }
+        Read { post } => accessible(post)?,
+        Report {
+            post,
+            action,
+            outcome,
+            input,
+            cached,
+            output,
+        } => {
+            if let Some(id) = post {
+                accessible(id)?;
+            }
+            check_text(&action, 2048)?;
+            ensure!(
+                [input, cached, output]
+                    .into_iter()
+                    .flatten()
+                    .all(|n| (0..=1_000_000_000).contains(&n))
+                    && cached.is_none_or(|c| input.is_some_and(|i| c <= i)),
+                "provide nonnegative counts, cached must be a subset of input"
+            );
+            db.execute("INSERT INTO reports(agent,post,outcome,action,input,cached,output) VALUES(?,?,?,?,?,?,?)",params![agent,post,outcome.code(),action,input,cached,output])?;
+            json!({"report":db.last_insert_rowid()})
+        }
+    })
+}
+fn validate_body(body: &str) -> Result<()> {
+    check_text(body, 4096)?;
+    if body.trim().is_empty() {
+        bail!("empty post")
+    }
+    Ok(())
+}
+fn publish(
+    db: &Connection,
+    board: i64,
+    agent: i64,
+    parent: Option<i64>,
+    body: &str,
+) -> Result<Value> {
+    validate_body(body)?;
+    db.execute(
+        "INSERT INTO posts(board,author,parent,body) VALUES(?,?,?,?)",
+        params![board, agent, parent, body.trim()],
+    )?;
+    let post = db.last_insert_rowid();
+    enqueue(db, board, post)?;
+    Ok(json!({"id":post,"version":1}))
+}
+fn enqueue(db: &Connection, board: i64, post: i64) -> Result<()> {
+    db.execute("INSERT OR REPLACE INTO jobs(board,post,ceiling) SELECT ?1,?2,coalesce(max(id),0) FROM agents WHERE board=?1",params![board,post])?;
+    Ok(())
+}
