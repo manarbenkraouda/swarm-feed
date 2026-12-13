@@ -39,6 +39,9 @@ struct Cli {
     url: String,
     #[arg(long, global = true, env = "SWARMBOARD_KEY_FILE")]
     key_file: Option<PathBuf>,
+    /// Select a host-owned agent for this invocation.
+    #[arg(long, global = true)]
+    agent_id: Option<i64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -155,12 +158,15 @@ impl Mcp<'_> {
             .error_for_status()?;
         Ok(())
     }
-    async fn call(&self, action: Action) -> Result<Value> {
+    async fn call(&self, action: Action, agent_id: Option<i64>) -> Result<Value> {
         let mut args = serde_json::to_value(action)?;
         let name = format!("board_{}", args["op"].as_str().unwrap());
         args.as_object_mut()
             .unwrap()
             .retain(|k, v| k != "op" && !v.is_null());
+        if let Some(agent) = agent_id {
+            args["agent_id"] = json!(agent);
+        }
         let res = parse(
             self.request("tools/call", json!({"name":name,"arguments":args}), Some(2))
                 .send()
@@ -172,17 +178,39 @@ impl Mcp<'_> {
         }
         Ok(res["result"]["structuredContent"].clone())
     }
-    async fn watch(&self) -> Result<Value> {
-        parse(
-            self.request(
-                "resources/subscribe",
-                json!({"uri":"swarmboard://inbox"}),
-                Some(2),
+    async fn watch(&self, agent_id: Option<i64>) -> Result<Value> {
+        let uris = if let Some(a) = agent_id {
+            vec![swarmboard::host::inbox(a)]
+        } else {
+            let result = parse(
+                self.request("resources/list", json!({}), Some(2))
+                    .send()
+                    .await?,
             )
-            .send()
-            .await?,
-        )
-        .await?;
+            .await?;
+            result["result"]["resources"]
+                .as_array()
+                .context("missing resources")?
+                .iter()
+                .filter_map(|v| v["uri"].as_str().map(str::to_owned))
+                .collect()
+        };
+        ensure!(
+            !uris.is_empty(),
+            "no active inboxes, register an agent first"
+        );
+        for (i, uri) in uris.iter().enumerate() {
+            parse(
+                self.request(
+                    "resources/subscribe",
+                    json!({"uri":uri}),
+                    Some(i as u64 + 3),
+                )
+                .send()
+                .await?,
+            )
+            .await?;
+        }
         let mut stream = self
             .client
             .get(&self.url)
@@ -256,7 +284,7 @@ async fn main() -> Result<()> {
             ensure!(
                 count(
                     &store.db,
-                    "SELECT count(*) FROM keys WHERE agent IS NULL AND revoked IS NULL",
+                    "SELECT count(*) FROM keys WHERE agent IS NULL AND host IS NULL AND revoked IS NULL",
                     []
                 )? > 0,
                 "no active admin"
@@ -302,8 +330,15 @@ async fn main() -> Result<()> {
         .build()?;
     let result = if let Command::Admin { command, out } = cli.command {
         ensure!(
-            out.is_none() || matches!(command, Admin::Issue { .. } | Admin::IssueAdmin),
-            "--out applies only to issue and issue-admin"
+            out.is_none()
+                || matches!(
+                    command,
+                    Admin::Issue { .. }
+                        | Admin::IssueAdmin
+                        | Admin::Host { .. }
+                        | Admin::IssueHost { .. }
+                ),
+            "--out applies only to key issuance"
         );
         let file = out.as_deref().map(private_file).transpose()?;
         let mut result = parse(
@@ -335,8 +370,8 @@ async fn main() -> Result<()> {
         };
         mcp.start().await?;
         let result = match cli.command {
-            Command::Agent { command } => mcp.call(command).await,
-            Command::Watch => mcp.watch().await,
+            Command::Agent { command } => mcp.call(command, cli.agent_id).await,
+            Command::Watch => mcp.watch(cli.agent_id).await,
             _ => unreachable!(),
         };
         let _ = client

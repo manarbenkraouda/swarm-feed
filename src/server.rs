@@ -181,8 +181,8 @@ pub fn error(e: anyhow::Error) -> Response {
     )
         .into_response()
 }
-pub fn admin_only(agent: Option<i64>) -> Result<()> {
-    if agent.is_some() {
+pub fn admin_only(who: crate::store::Identity) -> Result<()> {
+    if !who.is_admin() {
         bail!("admin required")
     }
     Ok(())
@@ -194,7 +194,7 @@ async fn admin(State(app): State<App>, h: HeaderMap, Json(cmd): Json<Admin>) -> 
             let Ok(identity) = s.auth(&token) else {
                 return Ok(None);
             };
-            if identity.agent.is_some() {
+            if !identity.is_admin() {
                 return Ok(None);
             }
             s.admin(cmd).map(Some)

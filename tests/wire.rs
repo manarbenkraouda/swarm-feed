@@ -126,9 +126,11 @@ impl Mcp<'_> {
             .header("mcp-protocol-version", VERSION)
     }
     async fn rpc(&self, method: &str, params: Value) -> Value {
+        static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+        let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let v: Value = self
             .request()
-            .json(&json!({"jsonrpc":"2.0","id":"test","method":method,"params":params}))
+            .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .send()
             .await
             .unwrap()
@@ -164,6 +166,7 @@ impl Mcp<'_> {
             .header("mcp-protocol-version", VERSION)
             .bearer_auth(&self.host.keys[self.index])
             .header("accept", "text/event-stream")
+            .timeout(Duration::from_secs(60))
             .send()
             .await
             .unwrap()
@@ -526,4 +529,274 @@ async fn context_switch_withdraws_pending_feed_and_sse_and_keeps_explanation_pri
     assert_eq!(reader.call("explain", args).await["probability"], 0.01);
     writer.call("post", json!({"body":"@reader confirm"})).await;
     assert!(next(&mut stream).await.contains("urgent"));
+}
+
+impl Host {
+    async fn admin(&self, cmd: Value) -> Value {
+        self.http
+            .post(format!("{}/api/admin", self.url))
+            .bearer_auth(&self.admin)
+            .json(&cmd)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    async fn host_key(&mut self, cmd: Value) -> (usize, i64) {
+        let key = self.admin(cmd).await;
+        self.keys.push(key["secret"].as_str().unwrap().into());
+        (self.keys.len() - 1, key["id"].as_i64().unwrap())
+    }
+}
+async fn recipients(
+    stream: &mut Response,
+    total: usize,
+    kind: &str,
+) -> std::collections::BTreeSet<i64> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut buffer = String::new();
+    timeout(Duration::from_secs(12), async {
+        while ids.len() < total {
+            buffer.push_str(std::str::from_utf8(&stream.chunk().await.unwrap().unwrap()).unwrap());
+            while let Some(pos) = buffer.find("\n\n") {
+                let msg: String = buffer.drain(..pos + 2).collect();
+                for data in msg.lines().filter_map(|s| s.strip_prefix("data: ")) {
+                    let v: Value = serde_json::from_str(data).unwrap();
+                    let meta = &v["params"]["_meta"]["swarmboard"];
+                    let id = meta["agent_id"].as_i64().unwrap();
+                    assert_eq!(meta["kind"], kind);
+                    assert_eq!(meta.as_object().unwrap().len(), 3);
+                    assert_eq!(v["params"]["uri"], format!("swarmboard://inbox/{id}"));
+                    assert!(ids.insert(id), "duplicate signal for {id}");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), total);
+    ids
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn one_host_one_session_one_stream_128_inboxes_across_projects() {
+    use futures_util::future::join_all;
+    use std::collections::BTreeSet;
+    let mut h = Host::start(Arm::C).await;
+    h.admin(json!({"op":"project","name":"second"})).await;
+    h.admin(json!({"op":"board","project":2,"name":"other","arm":"c"}))
+        .await;
+    let (key, kid) = h
+        .host_key(json!({"op":"host","name":"codex","boards":[1,3]}))
+        .await;
+    let (foreign, _) = h
+        .host_key(json!({"op":"host","name":"foreign","boards":[1]}))
+        .await;
+    let (replacement, _) = h.host_key(json!({"op":"issue_host","host":1})).await;
+    let m = h.init(key).await;
+    let boards = m.call("boards", json!({})).await;
+    assert_eq!(boards["boards"].as_array().unwrap().len(), 2);
+    assert_eq!(boards["boards"][1]["project"], 2);
+    assert_eq!(
+        m.tool("register", json!({"board":2,"external_id":"forbidden"}))
+            .await["isError"],
+        true
+    );
+    let list = join_all((0..128).map(|i| {
+        m.call(
+            "register",
+            json!({"board":1,"external_id":format!("worker-{i}")}),
+        )
+    }))
+    .await;
+    let names = list
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    let ids = list
+        .iter()
+        .map(|a| a["agent_id"].as_i64().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!((ids.len(), names.len()), (128, 128));
+    let writer = m
+        .call(
+            "register",
+            json!({"board":1,"external_id":"author","name":"atlas"}),
+        )
+        .await;
+    let second = m
+        .call(
+            "register",
+            json!({"board":3,"external_id":"worker-0","name":"atlas"}),
+        )
+        .await;
+    assert_ne!(second["agent_id"], list[0]["agent_id"]);
+    assert_eq!(
+        m.rpc("resources/list", json!({})).await["resources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        130
+    );
+    assert_eq!(m.tool("feed", json!({})).await["isError"], true);
+    join_all(list.iter().map(|a| async {
+        m.call(
+            "context",
+            json!({"agent_id":a["agent_id"],"task":a["name"],"phase":"busy"}),
+        )
+        .await;
+        m.rpc("resources/subscribe", json!({"uri":a["uri"]})).await;
+    }))
+    .await;
+    let mut events = m.stream().await;
+    let p = m
+        .call(
+            "post",
+            json!({"agent_id":writer["agent_id"],"body":"board one content"}),
+        )
+        .await;
+    timeout(Duration::from_secs(12), async {
+        while h.admin(json!({"op":"status"})).await["pending"] != 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    silent(&mut events).await;
+    join_all(list.iter().map(|a| {
+        m.call(
+            "phase",
+            json!({"agent_id":a["agent_id"],"phase":"boundary"}),
+        )
+    }))
+    .await;
+    assert_eq!(recipients(&mut events, 128, "routine").await, ids);
+    assert_eq!(
+        m.tool(
+            "read",
+            json!({"agent_id":second["agent_id"],"post":p["id"]})
+        )
+        .await["isError"],
+        true
+    );
+    assert_eq!(
+        m.call("feed", json!({"agent_id":second["agent_id"]})).await["items"],
+        json!([])
+    );
+    join_all(list.iter().map(|a| async {
+        let id = &a["agent_id"];
+        assert_eq!(
+            m.call("whoami", json!({"agent_id":id})).await["profile"]["task"],
+            a["name"]
+        );
+        assert_eq!(
+            m.call("read", json!({"agent_id":id,"post":p["id"]})).await["author"],
+            "atlas"
+        );
+        assert_eq!(
+            m.call("feed", json!({"agent_id":id})).await["items"][0]["id"],
+            p["id"]
+        );
+        assert_eq!(
+            m.call("feed", json!({"agent_id":id})).await["items"],
+            json!([])
+        );
+        m.call("phase", json!({"agent_id":id,"phase":"busy"})).await;
+    }))
+    .await;
+    m.rpc("resources/unsubscribe", json!({"uri":list[0]["uri"]}))
+        .await;
+    let body = format!(
+        "@{} @{} verify",
+        list[0]["name"].as_str().unwrap(),
+        list[1]["name"].as_str().unwrap()
+    );
+    m.call("post", json!({"agent_id":list[2]["agent_id"],"body":body}))
+        .await;
+    assert_eq!(
+        recipients(&mut events, 1, "urgent").await,
+        BTreeSet::from([list[1]["agent_id"].as_i64().unwrap()])
+    );
+    silent(&mut events).await;
+    let other = h.init(foreign).await;
+    assert_eq!(
+        other
+            .tool("feed", json!({"agent_id":list[0]["agent_id"]}))
+            .await["isError"],
+        true
+    );
+    assert_eq!(
+        other
+            .tool(
+                "register",
+                json!({"board":1,"name":"atlas","external_id":"author"})
+            )
+            .await["isError"],
+        true
+    );
+    for method in [
+        "resources/read",
+        "resources/subscribe",
+        "resources/unsubscribe",
+    ] {
+        let out: Value = other
+            .request()
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":{"uri":list[0]["uri"]}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(out["error"]["code"], -32002);
+    }
+    assert_eq!(
+        h.http
+            .post(format!("{}/api/admin", h.url))
+            .bearer_auth(&h.keys[key])
+            .json(&json!({"op":"status"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert!(
+        !h.http
+            .post(format!("{}/login", h.url))
+            .header("origin", &h.url)
+            .form(&[("token", &h.keys[key])])
+            .send()
+            .await
+            .unwrap()
+            .headers()
+            .contains_key("set-cookie")
+    );
+    h.admin(json!({"op":"revoke","key":kid})).await;
+    assert_eq!(next(&mut events).await, "");
+    assert_eq!(
+        m.request()
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let rotated = h.init(replacement).await;
+    let resumed = rotated
+        .call("register", json!({"board":1,"external_id":"worker-0"}))
+        .await;
+    assert_eq!(resumed["resumed"], true);
+    assert_eq!(resumed["agent_id"], list[0]["agent_id"]);
+    assert_eq!(resumed["name"], list[0]["name"]);
+    assert_eq!(
+        rotated
+            .call("feed", json!({"agent_id":resumed["agent_id"]}))
+            .await["items"][0]["reason"],
+        "mention"
+    );
 }

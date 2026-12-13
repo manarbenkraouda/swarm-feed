@@ -1,5 +1,6 @@
 pub mod bench;
 pub mod graph;
+pub mod host;
 pub mod intelligence;
 pub mod mcp;
 pub mod model;

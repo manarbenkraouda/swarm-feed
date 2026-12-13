@@ -51,6 +51,14 @@ pub enum Admin {
     Issue { agent: i64 },
     /// Create another global admin key. Use admin --out FILE issue-admin.
     IssueAdmin,
+    /// Create a host and issue its first credential on explicit board IDs.
+    Host {
+        name: String,
+        #[arg(long, required = true, value_delimiter = ',')]
+        boards: Vec<i64>,
+    },
+    /// Issue a replacement key for an existing host and its agents.
+    IssueHost { host: i64 },
     /// Invalidate a key by key ID. The last admin key is protected.
     Revoke { key: i64 },
     /// Suspend an agent and its keys.
@@ -92,6 +100,17 @@ impl Outcome {
 #[derive(Debug, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// List this host's boards and its registered identities.
+    Boards,
+    /// Create or resume an identity on one permitted board.
+    Register {
+        board: i64,
+        external_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+    },
     /// Replace my temporary work snapshot. Omitted text is cleared.
     State {
         #[command(flatten)]

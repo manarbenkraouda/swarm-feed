@@ -105,7 +105,7 @@ fn old_schema_retains_keys_posts_jobs_and_read_receipts() {
     drop(db);
     let mut s = common::open(&path);
     assert_eq!(s.auth("fixture").unwrap().agent, Some(1));
-    assert_eq!(count(&s.db, "PRAGMA user_version", []).unwrap(), 1);
+    assert_eq!(count(&s.db, "PRAGMA user_version", []).unwrap(), 2);
     drain(&mut s);
     assert_eq!(peek(&mut s, 1).as_array().unwrap().len(), 1);
     assert_eq!(peek(&mut s, 1)[0]["body"], "pending");

@@ -13,6 +13,12 @@ pub struct Store {
 pub struct Identity {
     pub key: i64,
     pub agent: Option<i64>,
+    pub host: Option<i64>,
+}
+impl Identity {
+    pub fn is_admin(self) -> bool {
+        self.agent.is_none() && self.host.is_none()
+    }
 }
 pub fn secret() -> String {
     use rand::RngCore;
@@ -41,27 +47,27 @@ pub fn rows<T, F: FnMut(&Row) -> rusqlite::Result<T>>(
 pub fn count(db: &Connection, sql: &str, p: impl Params) -> Result<i64> {
     Ok(db.query_row(sql, p, |r| r.get(0))?)
 }
-fn label(s: &str) -> Result<()> {
+pub(crate) fn label(s: &str) -> Result<()> {
     ensure!(
         !s.trim().is_empty() && s.len() <= 80 && !s.contains(char::is_control),
         "name must be 1–80 bytes without control characters"
     );
     Ok(())
 }
-fn check_text(s: &str, limit: usize) -> Result<()> {
+pub(crate) fn check_text(s: &str, limit: usize) -> Result<()> {
     ensure!(
         s.len() <= limit && !s.contains('\0'),
         "invalid text or over {limit} bytes"
     );
     Ok(())
 }
-fn issue(db: &Connection, agent: Option<i64>) -> Result<Value> {
+pub(crate) fn issue(db: &Connection, agent: Option<i64>, host: Option<i64>) -> Result<Value> {
     let key = secret();
     db.execute(
-        "INSERT INTO keys(digest,agent) VALUES(?,?)",
-        params![hash(&key), agent],
+        "INSERT INTO keys(digest,agent,host) VALUES(?,?,?)",
+        params![hash(&key), agent, host],
     )?;
-    Ok(json!({"id":db.last_insert_rowid(),"secret":key,"agent":agent}))
+    Ok(json!({"id":db.last_insert_rowid(),"secret":key,"agent":agent,"host":host}))
 }
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -69,10 +75,13 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(include_str!("schema.sql"))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        match count(&tx, "PRAGMA user_version", [])? {
-            0 => tx.execute_batch(include_str!("migration1.sql"))?,
-            1 => (),
-            _ => bail!("unsupported database schema"),
+        let version = count(&tx, "PRAGMA user_version", [])?;
+        ensure!((0..=2).contains(&version), "unsupported database schema");
+        if version < 1 {
+            tx.execute_batch(include_str!("migration1.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("migration2.sql"))?;
         }
         tx.commit()?;
         Ok(Self {
@@ -88,12 +97,12 @@ impl Store {
             count(&tx, "SELECT count(*) FROM keys", [])? == 0,
             "already initialized"
         );
-        let key = issue(&tx, None)?;
+        let key = issue(&tx, None, None)?;
         tx.commit()?;
         Ok(key["secret"].as_str().unwrap().into())
     }
     pub fn auth(&self, token: &str) -> Result<Identity> {
-        self.db.query_row("SELECT k.id,k.agent FROM keys k LEFT JOIN agents a ON k.agent=a.id WHERE digest=? AND revoked IS NULL AND (k.agent IS NULL OR a.active=1)",[hash(token)],|r|Ok(Identity{key:r.get(0)?,agent:r.get(1)?})).context("invalid or inactive key")
+        self.db.query_row("SELECT k.id,k.agent,k.host FROM keys k LEFT JOIN agents a ON k.agent=a.id WHERE digest=? AND revoked IS NULL AND (k.agent IS NULL OR a.active=1)",[hash(token)],|r|Ok(Identity{key:r.get(0)?,agent:r.get(1)?,host:r.get(2)?})).context("invalid or inactive key")
     }
     pub fn admin(&mut self, cmd: Admin) -> Result<Value> {
         use Admin::*;
@@ -139,23 +148,15 @@ impl Store {
                 json!({"id":db.last_insert_rowid()})
             }
             Agent { board, name, role } => {
-                ensure!(
-                    (1..=40).contains(&name.len())
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-                    "use 1–40 letters, digits, _ or - (ASCII)"
-                );
-                check_text(&role, 512)?;
-                db.execute("INSERT INTO agents(board,name,role,joined) VALUES(?1,?2,?3,(SELECT coalesce(max(id),0) FROM posts WHERE board=?1))",params![board,name,role])?;
-                let id = db.last_insert_rowid();
-                backfill(&db, board, id)?;
+                let id = crate::host::add_agent(&db, board, &name, &role, None, None)?;
                 json!({"id":id})
             }
-            Issue { agent } => issue(&db, Some(agent))?,
-            IssueAdmin => issue(&db, None)?,
+            Issue { agent } => issue(&db, Some(agent), None)?,
+            IssueAdmin => issue(&db, None, None)?,
+            Host { name, boards } => crate::host::create(&db, &name, boards)?,
+            IssueHost { host } => issue(&db, None, Some(host))?,
             Revoke { key } => {
-                ensure!(db.execute("UPDATE keys SET revoked=unixepoch() WHERE id=? AND revoked IS NULL AND (agent IS NOT NULL OR (SELECT count(*) FROM keys WHERE agent IS NULL AND revoked IS NULL)>1)",[key])?==1,"unknown, revoked or last admin key");
+                ensure!(db.execute("UPDATE keys SET revoked=unixepoch() WHERE id=? AND revoked IS NULL AND (host IS NOT NULL OR agent IS NOT NULL OR (SELECT count(*) FROM keys WHERE agent IS NULL AND host IS NULL AND revoked IS NULL)>1)",[key])?==1,"unknown, revoked or last admin key");
                 db.execute("DELETE FROM logins WHERE key=?", [key])?;
                 json!({"revoked":key})
             }
@@ -222,26 +223,26 @@ fn status(db: &Connection) -> Result<Value> {
     )?;
     let keys = rows(
         db,
-        "SELECT id,agent,created,revoked FROM keys ORDER BY id DESC",
+        "SELECT id,agent,created,revoked,host FROM keys ORDER BY id DESC",
         [],
         |r| {
             Ok(
-                json!({"id":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<i64>>(1)?,"created":r.get::<_,i64>(2)?,"revoked":r.get::<_,Option<i64>>(3)?}),
+                json!({"id":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<i64>>(1)?,"created":r.get::<_,i64>(2)?,"revoked":r.get::<_,Option<i64>>(3)?,"host":r.get::<_,Option<i64>>(4)?}),
             )
         },
     )?;
     Ok(
-        json!({"projects":projects,"boards":boards,"keys":keys,"agents":members(db,0)?,"pending":count(db,"SELECT count(*) FROM jobs",[])?}),
+        json!({"projects":projects,"boards":boards,"hosts":crate::host::all(db)?,"keys":keys,"agents":members(db,0)?,"pending":count(db,"SELECT count(*) FROM jobs",[])?}),
     )
 }
 fn members(db: &Connection, board: i64) -> Result<Vec<Value>> {
     rows(
         db,
-        "SELECT id,board,name,role,task,files,actions,active,busy,(SELECT count(*) FROM deliveries WHERE agent=a.id) FROM agents a WHERE ?1=0 OR board=?1 ORDER BY id",
+        "SELECT id,board,name,role,task,files,actions,active,busy,(SELECT count(*) FROM deliveries WHERE agent=a.id),host FROM agents a WHERE ?1=0 OR board=?1 ORDER BY id",
         [board],
         |r| {
             Ok(json!({
-                "id":r.get::<_,i64>(0)?,"board":r.get::<_,i64>(1)?,"name":r.get::<_,String>(2)?,"role":r.get::<_,String>(3)?,"task":r.get::<_,String>(4)?,"files":r.get::<_,String>(5)?,"actions":r.get::<_,String>(6)?,"active":r.get::<_,bool>(7)?,"busy":r.get::<_,bool>(8)?,"unread":r.get::<_,i64>(9)?
+                "id":r.get::<_,i64>(0)?,"board":r.get::<_,i64>(1)?,"name":r.get::<_,String>(2)?,"role":r.get::<_,String>(3)?,"task":r.get::<_,String>(4)?,"files":r.get::<_,String>(5)?,"actions":r.get::<_,String>(6)?,"active":r.get::<_,bool>(7)?,"busy":r.get::<_,bool>(8)?,"unread":r.get::<_,i64>(9)?,"host":r.get::<_,Option<i64>>(10)?
             }))
         },
     )
@@ -300,6 +301,7 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
         .context("post not found")
     };
     Ok(match cmd {
+        Boards | Register { .. } => bail!("host credential required"),
         Explain { .. } | State { .. } | Event { .. } => unreachable!(),
         Whoami => {
             json!({"agent":agent,"board":board,"arm":arm,"working":working(db,agent)?.map(|(state,expires)|json!({"state":state,"expires":expires})),"profile":members(db,board)?.into_iter().find(|m|m["id"]==agent)})

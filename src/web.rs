@@ -51,7 +51,7 @@ fn cookie(h: &HeaderMap) -> String {
 fn authenticated(s: &Store, cookie: &str) -> Result<i64> {
     count(
         &s.db,
-        "SELECT k.id FROM logins l JOIN keys k ON k.id=l.key WHERE l.digest=? AND k.revoked IS NULL AND k.agent IS NULL AND l.expires>unixepoch()",
+        "SELECT k.id FROM logins l JOIN keys k ON k.id=l.key WHERE l.digest=? AND k.revoked IS NULL AND k.agent IS NULL AND k.host IS NULL AND l.expires>unixepoch()",
         [cookie],
     )
 }
@@ -63,7 +63,7 @@ async fn login(State(app): State<App>, Form(login): Form<Login>) -> Response {
     let res = app
         .run(move |s| {
             let who = s.auth(login.token.trim())?;
-            admin_only(who.agent)?;
+            admin_only(who)?;
             let token = secret();
             s.db.execute("DELETE FROM logins WHERE expires<=unixepoch()", [])?;
             s.db.execute(
@@ -281,7 +281,7 @@ fn console(status: &Value, selected: Option<i64>, d: &Value, current: i64) -> Re
             p{"Admin keys are global. Agent keys are scoped to this board."}
             @for key in array(status,"keys"){
                 @let owner=agents.iter().find(|a|a["id"]==key["agent"]);
-                @if key["agent"].is_null() || owner.is_some(){
+                @if key["host"].is_null() && (key["agent"].is_null() || owner.is_some()){
                   div.entry{
                     span{"#" (key["id"]) " · " @if let Some(a)=owner{"@" (text(&a["name"]))}@else{"Admin"} @if key["id"]==current{" (you)"}}
                     @if key["revoked"].is_null(){(operation("revoke",&key["id"],"Revoke",id))} @else{small{"REVOKED"}}

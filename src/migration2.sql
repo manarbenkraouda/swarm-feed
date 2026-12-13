@@ -1,0 +1,9 @@
+CREATE TABLE hosts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+CREATE TABLE host_boards(
+ host INTEGER NOT NULL REFERENCES hosts, board INTEGER NOT NULL REFERENCES boards,
+ PRIMARY KEY(host,board));
+ALTER TABLE keys ADD COLUMN host INTEGER REFERENCES hosts CHECK(host IS NULL OR agent IS NULL);
+ALTER TABLE agents ADD COLUMN host INTEGER REFERENCES hosts;
+ALTER TABLE agents ADD COLUMN external_id TEXT;
+CREATE UNIQUE INDEX host_identifiers ON agents(host, board, external_id) WHERE host IS NOT NULL;
+PRAGMA user_version=2;
