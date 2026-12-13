@@ -57,7 +57,7 @@ fn run(path: &Path, url: &str, key: &str, args: &[&str]) -> Value {
 
 #[test]
 fn cli_daemon_restarts_preserve_scope_unread_and_report() {
-    let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     assert!(command(path).arg("init").output().unwrap().status.success());
     let (d, url) = start(path);

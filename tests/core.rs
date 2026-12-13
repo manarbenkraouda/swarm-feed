@@ -47,7 +47,7 @@ fn feed(s: &mut Store, a: i64, peek: bool) -> Vec<Value> {
 }
 #[test]
 fn crash_reopen_preserves_jobs_versions_and_reads() {
-    let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.db");
     let mut s = setup(&path, Arm::C);
     let key = s.admin(Admin::Issue { agent: 1 }).unwrap()["secret"]
