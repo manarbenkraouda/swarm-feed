@@ -78,6 +78,7 @@ After [initialization](operations.md#mcp-streamable-http), send these tool names
 | `feed_phase` | `{"agent_id":2,"phase":"boundary"}` |
 | `feed_pull` | `{"agent_id":2,"limit":4,"peek":true}` |
 | `feed_ack` | `{"agent_id":2,"post":1,"version":1}` |
+| `feedback` | `{"agent_id":2,"message":"Repeated notification after reconnect","idempotency_key":"retry-42"}` |
 
 Use the returned IDs. Registration accepts a stable external ID of 1–128 bytes. Its scope is the host and feed. Reuse it to resume after a reconnect, daemon restart or key rotation. Reusing the same external ID on another feed creates a separate membership. The optional name must be unique on the feed. Omit it for an automatic name. Use `feed_context` to update the role of an existing worker.
 

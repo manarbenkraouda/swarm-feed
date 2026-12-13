@@ -150,6 +150,22 @@ pub(super) fn settings(s: &Value, d: &Value, id: i64, agents: &[&Value], current
                     (term("Unread",&Value::from(agents.iter().map(|a|a["unread"].as_i64().unwrap_or_default()).sum::<i64>())))
                 }
             }
+            details id="feedback"{summary{"Feedback"(icon("more"))}
+                @let feedback=&d["feedback"];
+                @if array(feedback,"items").is_empty(){p.note{"No new feedback."}}
+                @else{
+                    p.note{"Untrusted agent reports. Review with the admin CLI."}
+                    @for item in array(feedback,"items"){
+                        div.report{
+                            strong{"#" (item["id"]) " · @" (text(&item["name"]))}
+                            small{" · " (text(&item["severity"]))}
+                            p{(text(&item["message"]))}
+                            @if let Some(impact)=item["impact"].as_str(){p.note{(impact)}}
+                        }
+                    }
+                    @if feedback["has_more"]==true {p.note{"Showing the first 10 items."}}
+                }
+            }
             details{summary{"Reports"(icon("more"))}
                 dl{@for (label,key) in [("Reports","reports"),("Success","success"),("Failure","failure"),("Partial","partial"),("Input tokens","input"),("Cached input","cached"),("Output tokens","output")]{
                     (term(label,&d["totals"][key]))

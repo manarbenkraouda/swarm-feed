@@ -113,7 +113,7 @@ static DEF: LazyLock<Regex> = LazyLock::new(|| {
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Za-z_]\w*)\s*\(").unwrap());
 static IMPORT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?m)\b(?:from|import|require)\s*\(?['" ]*([\w./-]+)"#).unwrap());
-static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)-----BEGIN [^\n]*PRIVATE KEY|\b(?:AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|sb_[a-f0-9]{64})|(?:secret|token|password|passwd|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*["'][^"'\n]{4,}|://[^/\s:]+:[^/\s]+@"#).unwrap()
 });
 fn parse(path: &str, body: &str) -> Tree {

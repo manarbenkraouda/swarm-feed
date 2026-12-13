@@ -189,18 +189,22 @@ pub fn admin_only(who: crate::store::Identity) -> Result<()> {
 }
 async fn admin(State(app): State<App>, h: HeaderMap, Json(cmd): Json<Admin>) -> Response {
     let token = bearer(&h);
-    match app
-        .change(move |s| -> Result<Option<Value>> {
-            let Ok(identity) = s.auth(&token) else {
-                return Ok(None);
-            };
-            if !identity.is_admin() {
-                return Ok(None);
-            }
-            s.admin(cmd).map(Some)
-        })
-        .await
-    {
+    let feedback = matches!(cmd, Admin::Feedback(_) | Admin::FeedbackStatus { .. });
+    let call = move |s: &mut Store| -> Result<Option<Value>> {
+        let Ok(identity) = s.auth(&token) else {
+            return Ok(None);
+        };
+        if !identity.is_admin() {
+            return Ok(None);
+        }
+        s.admin(cmd).map(Some)
+    };
+    let result = if feedback {
+        app.run(call).await
+    } else {
+        app.change(call).await
+    };
+    match result {
         Ok(Some(mut v)) => {
             // HTTP status and inspect have no renamed operation to signal the
             // caller's generation. Keep the old fields for unversioned clients.

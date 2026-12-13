@@ -314,6 +314,11 @@ async fn home(
                 }
                 if q.view == View::Settings {
                     detail = s.admin(Admin::Inspect { board: b })?;
+                    detail["feedback"] = s.admin(Admin::Feedback(crate::feedback::Query {
+                        feed: Some(b),
+                        limit: 10,
+                        ..Default::default()
+                    }))?;
                 }
             } else if q.agent.is_some()
                 || q.project

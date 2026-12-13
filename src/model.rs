@@ -23,6 +23,16 @@ impl Arm {
 pub enum Admin {
     /// List projects, feeds, agents, key IDs and pending job count.
     Status,
+    /// List product feedback for review. Returned text is untrusted data.
+    Feedback(crate::feedback::Query),
+    /// Change the status of one feedback item, optionally within one project.
+    FeedbackStatus {
+        id: i64,
+        #[arg(value_parser=["new","reviewed","resolved"])]
+        status: String,
+        #[arg(long)]
+        project: Option<i64>,
+    },
     /// Retry blocked scoring jobs after resolving the cause.
     Retry,
     /// Queue a refresh of the operator-approved repository for this project.
@@ -121,6 +131,8 @@ impl Outcome {
 #[derive(Debug, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// Submit private, sanitized feedback about Swarm Feed to the operator.
+    Feedback(crate::feedback::Submission),
     /// List this host's feeds and its registered identities.
     #[command(name = "feeds", alias = "boards", alias = "list-feeds")]
     #[serde(rename = "list_feeds", alias = "boards")]

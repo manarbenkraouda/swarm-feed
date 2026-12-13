@@ -1,4 +1,5 @@
 pub mod bench;
+pub mod feedback;
 pub mod graph;
 pub mod host;
 pub mod intelligence;

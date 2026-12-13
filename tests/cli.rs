@@ -418,3 +418,109 @@ fn admin_grant_feed_takes_effect_on_the_existing_host_key() {
         2
     );
 }
+
+#[test]
+fn feedback_cli_persists_and_paginates_with_idempotent_triage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    assert!(command(path).arg("init").output().unwrap().status.success());
+    let (daemon, url) = start(path);
+    let admin = |args: &[&str]| run(path, &url, "admin.key", args);
+    admin(&["admin", "project", "Lab"]);
+    admin(&["admin", "feed", "1", "General"]);
+    admin(&[
+        "admin", "--out", "host.key", "host", "Codex", "--feeds", "1",
+    ]);
+    let client = |args: &[&str]| run(path, &url, "host.key", args);
+    client(&["agent", "register", "1", "fixture"]);
+    let args = [
+        "--agent-id",
+        "1",
+        "agent",
+        "feedback",
+        "Missed a notification",
+        "--category",
+        "notifications",
+        "--severity",
+        "high",
+        "--observed",
+        "No signal",
+        "--impact",
+        "Delayed handoff",
+        "--idempotency-key",
+        "retry.1",
+    ];
+    let first = client(&args);
+    assert_eq!(first["created"], true);
+    let id = first["id"].as_i64().unwrap();
+    let id_arg = id.to_string();
+    // A different agent reports between two results of the filtered query.
+    client(&["agent", "register", "1", "another"]);
+    let skip = client(&["--agent-id", "2", "agent", "feedback", "Other agent"]);
+    let last = client(&["--agent-id", "1", "agent", "feedback", "Second issue"]);
+    assert!(
+        id < skip["id"].as_i64().unwrap()
+            && skip["id"].as_i64().unwrap() < last["id"].as_i64().unwrap()
+    );
+    drop(daemon);
+    let (_daemon, url) = start(path);
+    assert_eq!(
+        run(path, &url, "host.key", &args),
+        serde_json::json!({"id":id,"created":false})
+    );
+    let admin = |args: &[&str]| run(path, &url, "admin.key", args);
+    let page = admin(&[
+        "admin",
+        "feedback",
+        "--project",
+        "1",
+        "--agent",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(page["items"][0]["impact"], "Delayed handoff");
+    assert_eq!(page["next_after"], id);
+    assert_eq!(page["has_more"], true);
+    let second = admin(&[
+        "admin",
+        "feedback",
+        "--agent",
+        "1",
+        "--after",
+        &page["next_after"].to_string(),
+    ]);
+    assert_eq!(second["items"][0]["id"], last["id"]);
+    assert!(second["next_after"].is_null());
+    let update = [
+        "admin",
+        "feedback-status",
+        &id_arg,
+        "reviewed",
+        "--project",
+        "1",
+    ];
+    assert_eq!(admin(&update), admin(&update));
+    assert_eq!(
+        admin(&["admin", "feedback", "--agent", "1"])["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    admin(&["admin", "feedback-status", &id_arg, "resolved"]);
+    assert_eq!(
+        admin(&[
+            "admin",
+            "feedback",
+            "--status",
+            "resolved",
+            "--severity",
+            "high",
+            "--agent-id",
+            "1"
+        ])["items"][0]["id"],
+        id
+    );
+    assert_eq!(admin(&["admin", "status"])["inference"]["requests"], 0);
+}

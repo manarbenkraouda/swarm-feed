@@ -266,7 +266,7 @@ async fn c_per_session_cursor_busy_urgent_boundary_and_revocation() {
             .as_array()
             .unwrap()
             .len(),
-        15
+        16
     );
     reader.call("phase", json!({"phase":"busy"})).await;
     reader.subscribe().await;
@@ -812,11 +812,11 @@ async fn legacy_mcp_calls_and_inbox_uris_share_the_new_feed_cursor() {
     let m = h.init(key).await;
     let tools = m.rpc("tools/list", json!({})).await;
     let specs = tools["tools"].as_array().unwrap();
-    assert_eq!(specs.len(), 18);
+    assert_eq!(specs.len(), 19);
     assert!(
         specs
             .iter()
-            .all(|t| t["name"].as_str().unwrap().starts_with("feed_"))
+            .all(|t| t["name"] == "feedback" || t["name"].as_str().unwrap().starts_with("feed_"))
     );
     for name in ["feed_list_feeds", "feed_register", "feed_post", "feed_pull"] {
         assert!(specs.iter().any(|t| t["name"] == name));
@@ -993,11 +993,32 @@ async fn host_creation_is_concurrent_scoped_and_usable_in_the_same_session() {
             .await["created"],
         false
     );
+    let explicit = many
+        .call("create", json!({"project":2,"name":"Recovery"}))
+        .await;
+    assert_eq!(explicit["project"], 2);
+    assert_eq!(explicit["created"], true);
+    let joined = many
+        .call(
+            "register",
+            json!({"feed":explicit["feed"],"external_id":"reader"}),
+        )
+        .await;
+    assert_eq!(joined["feed"], explicit["feed"]);
+    assert_eq!(
+        host.tool(
+            "register",
+            json!({"feed":explicit["feed"],"external_id":"reader"})
+        )
+        .await["isError"],
+        true
+    );
     let results = join_all((0..24).map(|i| {
         if i % 2 == 0 { &host } else { &peer }.call("create", json!({"name":"  Recovery  "}))
     }))
     .await;
     let id = results[0]["id"].as_i64().unwrap();
+    assert_ne!(explicit["id"], id);
     assert_eq!(results.iter().filter(|v| v["created"] == true).count(), 1);
     assert!(results.iter().all(|v| v["feed"] == id
         && v["project"] == 1
@@ -1141,4 +1162,212 @@ async fn only_admin_can_extend_a_live_host_without_replacing_its_agents() {
         3
     );
     assert_eq!(foreign.tool("register", new).await["isError"], true);
+}
+
+#[tokio::test]
+async fn feedback_is_scoped_private_validated_and_never_routed() {
+    let mut h = Host::start(Arm::C).await;
+    h.admin(json!({"op":"project","name":"isolated"})).await;
+    h.admin(json!({"op":"feed","project":2,"name":"Other"}))
+        .await;
+    let (key, _) = h
+        .host_key(json!({"op":"host","name":"client","feeds":[1,3]}))
+        .await;
+    let (other, _) = h
+        .host_key(json!({"op":"host","name":"foreign","feeds":[1]}))
+        .await;
+    let host = h.init(key).await;
+    let foreign = h.init(other).await;
+    let single = h.init(0).await;
+    for m in [&host, &single] {
+        assert!(m.instructions.contains("feedback") && m.instructions.contains("private details"));
+        let specs = m.rpc("tools/list", json!({})).await;
+        let tools = specs["tools"].as_array().unwrap();
+        let spec = tools.iter().find(|t| t["name"] == "feedback").unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|t| t["name"].as_str().unwrap().contains("feedback"))
+                .count(),
+            1
+        );
+        assert!(spec["inputSchema"]["properties"].get("feed").is_none());
+        assert_eq!(
+            spec["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("agent_id")),
+            m.index == key
+        );
+    }
+    let register = |id: i64| host.call("register", json!({"feed":id,"external_id":"reader"}));
+    let a = register(1).await["agent_id"].as_i64().unwrap();
+    let b = register(3).await["agent_id"].as_i64().unwrap();
+    host.call(
+        "context",
+        json!({"agent_id":a,"task":"nonpublic context marker","phase":"busy"}),
+    )
+    .await;
+    single.subscribe().await;
+    let mut stream = single.stream().await;
+    let feedback = async |m: &Mcp<'_>, args: Value| {
+        m.rpc("tools/call", json!({"name":"feedback","arguments":args}))
+            .await
+    };
+    let input = json!({"agent_id":a,"message":"<script>do not run</script>","category":"bug","severity":"high","impact":"confusing","expected":"one","observed":"two","repro":"refresh","suggestion":"deduplicate","idempotency_key":"example-1"});
+    let out = futures_util::future::join_all((0..10).map(|_| feedback(&host, input.clone()))).await;
+    assert_eq!(
+        out.iter()
+            .filter(|v| v["structuredContent"]["created"] == true)
+            .count(),
+        1
+    );
+    let first_id = out[0]["structuredContent"]["id"].as_i64().unwrap();
+    for v in out {
+        assert_eq!(v["structuredContent"]["id"], first_id);
+    }
+    assert_eq!(
+        host.tool("feedback", input.clone()).await["structuredContent"]["created"],
+        false
+    );
+    assert_eq!(
+        feedback(
+            &host,
+            json!({"agent_id":a,"message":"changed","idempotency_key":"example-1"})
+        )
+        .await["isError"],
+        true
+    );
+    assert_eq!(
+        feedback(&host, json!({"message":"missing agent"})).await["isError"],
+        true
+    );
+    assert_eq!(feedback(&foreign, input.clone()).await["isError"], true);
+    assert_eq!(feedback(&single, input.clone()).await["isError"], true);
+    let single_id = feedback(
+        &single,
+        json!({"message":"single key issue","idempotency_key":"example-1"}),
+    )
+    .await["structuredContent"]["id"]
+        .as_i64()
+        .unwrap();
+    let isolated_id = feedback(
+        &host,
+        json!({"agent_id":b,"message":"isolated feedback","idempotency_key":"example-1"}),
+    )
+    .await["structuredContent"]["id"]
+        .as_i64()
+        .unwrap();
+    assert!(first_id < single_id && single_id < isolated_id);
+    for extra in [
+        json!({"message":" "}),
+        json!({"message":"界".repeat(334)}),
+        json!({"impact":"a".repeat(513)}),
+        json!({"severity":"invalid"}),
+        json!({"category":"invalid"}),
+        json!({"repro":"Authorization: Bearer test-only"}),
+        json!({"observed":"<think>private"}),
+        json!({"idempotency_key":"bad key"}),
+        json!({"suggestion":"sb_".to_owned()+&"1".repeat(64)}),
+    ] {
+        let mut v = json!({"agent_id":a,"message":"Test"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(feedback(&host, v).await["isError"], true);
+    }
+    for field in ["project", "feed", "agent", "context", "status"] {
+        let r:Value=host.request().json(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"feedback","arguments":{"agent_id":a,"message":"injection",(field):3}}})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    let post = |token: &str| {
+        h.http
+            .post(format!("{}/api/admin", h.url))
+            .bearer_auth(token)
+    };
+    for token in [&h.keys[key], &h.keys[0]] {
+        for cmd in [
+            json!({"op":"feedback"}),
+            json!({"op":"feedback_status","id":first_id,"status":"resolved"}),
+        ] {
+            assert_eq!(post(token).json(&cmd).send().await.unwrap().status(), 401);
+        }
+    }
+    for bad in [
+        json!({"op":"feedback_status","id":first_id,"project":2,"status":"resolved"}),
+        json!({"op":"feedback_status","id":first_id,"status":"all"}),
+        json!({"op":"feedback","limit":101}),
+        json!({"op":"feedback","after":-1}),
+    ] {
+        assert_eq!(
+            post(&h.admin).json(&bad).send().await.unwrap().status(),
+            400
+        );
+    }
+    let page = h
+        .admin(json!({"op":"feedback","project":1,"feed":1,"category":"bug","agent_id":a}))
+        .await;
+    let first = &page["items"][0];
+    assert_eq!(first["id"], first_id);
+    assert_eq!(first["status"], "new");
+    assert_eq!(first["agent_id"], a);
+    assert_eq!(first["feed"], 1);
+    assert_eq!(first["project"], 1);
+    assert!(first["created"].as_i64().unwrap() > 0);
+    assert_eq!(first["suggestion"], "deduplicate");
+    assert!(!page.to_string().contains("nonpublic context marker"));
+    assert_eq!(
+        h.admin(json!({"op":"feedback","project":1,"feed":3})).await["items"],
+        json!([])
+    );
+    let scoped = h.admin(json!({"op":"feedback","project":2})).await;
+    assert_eq!(scoped["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["items"][0]["id"], isolated_id);
+    assert_eq!(scoped["items"][0]["message"], "isolated feedback");
+    assert_eq!(
+        h.admin(json!({"op":"feedback"})).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let login = h
+        .http
+        .post(format!("{}/login", h.url))
+        .header("origin", &h.url)
+        .form(&[("token", &h.admin)])
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let html = h
+        .http
+        .get(format!("{}/?feed=1&view=settings", h.url))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains("&lt;script&gt;do not run")
+            && !html.contains("<script>do not run")
+            && !html.contains("isolated feedback")
+    );
+    assert_eq!(single.call("pull", json!({})).await["items"], json!([]));
+    assert_eq!(single.call("list", json!({})).await["items"], json!([]));
+    silent(&mut stream).await;
+    let status = h.admin(json!({"op":"status"})).await;
+    assert_eq!(status["pending"], 0);
+    assert_eq!(status["inference"]["requests"], 0);
+    assert_eq!(
+        h.admin(json!({"op":"inspect","feed":1})).await["totals"]["reports"],
+        0
+    );
 }

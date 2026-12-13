@@ -76,12 +76,15 @@ impl Store {
         db.execute_batch(include_str!("schema.sql"))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version = count(&tx, "PRAGMA user_version", [])?;
-        ensure!((0..=2).contains(&version), "unsupported database schema");
+        ensure!((0..=3).contains(&version), "unsupported database schema");
         if version < 1 {
             tx.execute_batch(include_str!("migration1.sql"))?;
         }
         if version < 2 {
             tx.execute_batch(include_str!("migration2.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("migration3.sql"))?;
         }
         tx.commit()?;
         Ok(Self {
@@ -116,6 +119,12 @@ impl Store {
                 }
                 v
             }
+            Feedback(query) => crate::feedback::list(&db, query)?,
+            FeedbackStatus {
+                id,
+                status,
+                project,
+            } => crate::feedback::triage(&db, id, &status, project)?,
             Retry => {
                 json!({"retried":db.execute("UPDATE jobs SET attempts=0,retry_after=0,failure=NULL WHERE attempts>0",[])?})
             }
@@ -315,6 +324,7 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
         .context("post not found")
     };
     Ok(match cmd {
+        Feedback(input) => crate::feedback::submit(db, agent, input)?,
         Boards | Create { .. } | Register { .. } => bail!("host credential required"),
         Explain { .. } | State { .. } | Event { .. } => unreachable!(),
         Whoami => {

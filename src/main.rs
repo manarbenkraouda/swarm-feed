@@ -153,7 +153,11 @@ impl Mcp<'_> {
     }
     async fn call(&self, action: Action, agent_id: Option<i64>) -> Result<Value> {
         let mut args = serde_json::to_value(action)?;
-        let name = format!("feed_{}", args["op"].as_str().unwrap());
+        let name = if args["op"] == "feedback" {
+            "feedback".to_owned()
+        } else {
+            format!("feed_{}", args["op"].as_str().unwrap())
+        };
         args.as_object_mut()
             .unwrap()
             .retain(|k, v| k != "op" && !v.is_null());
@@ -344,7 +348,13 @@ async fn main() -> Result<()> {
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let result = if let Command::Admin { command, out } = cli.command {
+    let result = if let Command::Admin { mut command, out } = cli.command {
+        if let Admin::Feedback(query) = &mut command
+            && let Some(id) = cli.agent_id
+        {
+            ensure!(query.agent.is_none_or(|a| a == id), "Use one agent filter");
+            query.agent = Some(id);
+        }
         ensure!(
             out.is_none()
                 || matches!(

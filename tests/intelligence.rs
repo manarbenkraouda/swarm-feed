@@ -105,7 +105,7 @@ fn old_schema_retains_keys_posts_jobs_and_read_receipts() {
     drop(db);
     let mut s = common::open(&path);
     assert_eq!(s.auth("fixture").unwrap().agent, Some(1));
-    assert_eq!(count(&s.db, "PRAGMA user_version", []).unwrap(), 2);
+    assert_eq!(count(&s.db, "PRAGMA user_version", []).unwrap(), 3);
     drain(&mut s);
     assert_eq!(peek(&mut s, 1).as_array().unwrap().len(), 1);
     assert_eq!(peek(&mut s, 1)[0]["body"], "pending");
@@ -755,4 +755,71 @@ fn jev_upgrade_clears_active_and_paused_scores_and_reuses_qwen() {
     s.configure(Some(mock.engine()), &[]).unwrap();
     assert!(!s.step().unwrap());
     mock.verify();
+}
+
+#[test]
+fn feedback_migration_from_v2_preserves_existing_work_without_inference() {
+    let mock = Mock::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    db.execute_batch(include_str!("../src/migration1.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../src/migration2.sql"))
+        .unwrap();
+    db.execute_batch("INSERT INTO projects(id,name) VALUES(9,'Project');
+        INSERT INTO boards(id,project,name,arm) VALUES(5,9,'Feed','c');
+        INSERT INTO hosts VALUES(8,'team');
+        INSERT INTO host_boards VALUES(8,5);
+        INSERT INTO agents(id,board,name,role,host,external_id) VALUES(7,5,'worker','test',8,'stable');
+        INSERT INTO posts(id,board,author,body) VALUES(1,5,7,'message');
+        INSERT INTO reads VALUES(7,1,1);").unwrap();
+    db.execute(
+        "INSERT INTO keys(digest,host) VALUES(?,8)",
+        [hash("fixture-only")],
+    )
+    .unwrap();
+    drop(db);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(count(&store.db, "PRAGMA user_version", []).unwrap(), 3);
+    assert_eq!(store.auth("fixture-only").unwrap().host, Some(8));
+    let input = || {
+        serde_json::from_value::<Action>(
+            json!({"op":"feedback","message":"Missing timestamp","idempotency_key":"time-1"}),
+        )
+        .unwrap()
+    };
+    store.configure(Some(mock.engine()), &[]).unwrap();
+    drain(&mut store);
+    assert_eq!(store.action(7, input()).unwrap()["created"], true);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.action(7, input()).unwrap()["created"], false);
+    let page = store.admin(Admin::Feedback(Default::default())).unwrap();
+    let row = &page["items"][0];
+    assert_eq!(
+        (
+            row["project"].as_i64(),
+            row["feed"].as_i64(),
+            row["agent_id"].as_i64()
+        ),
+        (Some(9), Some(5), Some(7))
+    );
+    for (table, n) in [
+        ("posts", 1),
+        ("reads", 1),
+        ("host_boards", 1),
+        ("feedback", 1),
+        ("jobs", 0),
+        ("reports", 0),
+        ("decisions", 0),
+        ("deliveries", 0),
+    ] {
+        assert_eq!(
+            count(&store.db, &format!("SELECT count(*) FROM {table}"), []).unwrap(),
+            n
+        );
+    }
+    assert!(mock.script.calls.lock().unwrap().is_empty());
 }
