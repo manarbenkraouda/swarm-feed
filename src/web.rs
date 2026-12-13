@@ -1,5 +1,9 @@
+mod art;
+mod controls;
+mod timeline;
 use crate::{model::Admin, server::*, store::*};
 use anyhow::{Context, Result};
+use art::{avatar, icon};
 use axum::{
     Form, Router,
     extract::{Query, State},
@@ -7,15 +11,45 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use controls::*;
 use maud::{DOCTYPE, Markup, html};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use timeline::Timeline;
 
 pub fn router() -> Router<App> {
-    Router::new()
+    let mut routes = Router::new();
+    macro_rules! font {
+        ($name:literal) => {
+            routes = routes.route(
+                concat!("/fonts/", $name),
+                get(|| async {
+                    (
+                        [("content-type", "font/woff2")],
+                        include_bytes!(concat!("../assets/fonts/", $name)).as_slice(),
+                    )
+                }),
+            );
+        };
+    }
+    font!("instrument-serif-latin.woff2");
+    font!("instrument-serif-latin-ext.woff2");
+    font!("instrument-sans-latin.woff2");
+    font!("instrument-sans-latin-ext.woff2");
+    routes
         .route("/", get(home))
+        .route("/timeline", get(fragment))
+        .route(
+            "/console.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("console.js"),
+                )
+            }),
+        )
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/manage", post(manage))
@@ -25,20 +59,21 @@ pub fn router() -> Router<App> {
         )
 }
 fn page(content: Markup) -> Response {
-    Html(html!{(DOCTYPE) html lang="en" {
-        head{meta charset="utf-8"; meta name="viewport" content="width=device-width, initial-scale=1";title{"Swarmboard · Control room"} link rel="stylesheet" href="/style.css";}
+    Html(html!{(DOCTYPE) html lang="en"{
+        head{meta charset="utf-8";meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover";
+            title{"Swarmboard"} link rel="stylesheet" href="/style.css";script defer src="/console.js"{}}
         body{(content)}
     }}.into_string()).into_response()
 }
-fn brand() -> Markup {
-    html! {a.brand href="/" {span.logo aria-hidden="true" {"✳"} "Swarmboard"}}
-}
 fn signin(failed: bool) -> Response {
-    page(html! {main.login{(brand()) section.card{
-        small{"CONTROL ROOM"} h1{"Sign in"} p{"Use an administrator key to manage boards and access."}
-        @if failed {p.warn{"Invalid or revoked admin key."}}
-        form.stack method="post" action="/login" {label{"Admin key" input name="token" type="password" required autocomplete="off" placeholder="sb_…";} button{"Sign in"}}
-    }}})
+    page(html! {main.standalone{
+        h1{"Swarmboard"}
+        form method="post" action="/login" {
+            label{"Admin key" input name="token" autocomplete="current-password" required type="password" autofocus;}
+            @if failed{p.error role="alert"{"Invalid or revoked key."}}
+            button.button{"Sign in"}
+        }
+    }})
 }
 fn cookie(h: &HeaderMap) -> String {
     hash(
@@ -100,10 +135,22 @@ async fn logout(State(app): State<App>, h: HeaderMap) -> Response {
     );
     res
 }
-fn decode(mut form: HashMap<String, String>) -> Result<Admin> {
+fn decode(mut f: HashMap<String, String>) -> Result<Admin> {
+    if f.get("op").is_some_and(|op| op == "host") {
+        let name = f.remove("name").context("Missing host name")?;
+        let boards = f
+            .keys()
+            .filter_map(|k| k.strip_prefix("board_"))
+            .map(str::parse)
+            .collect::<Result<Vec<i64>, _>>()?;
+        return Ok(Admin::Host { name, boards });
+    }
     let mut fields = serde_json::Map::new();
-    for (name, value) in form.drain() {
-        let v = if matches!(name.as_str(), "project" | "board" | "agent" | "key") {
+    for (name, value) in f.drain() {
+        let v = if matches!(
+            name.as_str(),
+            "project" | "board" | "agent" | "key" | "host"
+        ) {
             Value::from(value.parse::<i64>().context("invalid ID")?)
         } else {
             Value::String(value)
@@ -118,26 +165,42 @@ async fn manage(
     Form(mut form): Form<HashMap<String, String>>,
 ) -> Response {
     let session = cookie(&h);
-    let selected = form.remove("selected").and_then(|v| v.parse::<i64>().ok());
-    let board = form.get("op").is_some_and(|v| v == "board");
+    let selected = form
+        .remove("selected")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+    let op = form.get("op").cloned().unwrap_or_default();
     let result = app
         .change(move |s| {
             authenticated(s, &session).context("Sign in again")?;
             s.admin(decode(form)?)
         })
         .await;
+    let view = if matches!(op.as_str(), "agent" | "pause" | "resume" | "issue") {
+        "agents"
+    } else {
+        "settings"
+    };
+    let back = selected.map_or(format!("/?view={view}"), |id| {
+        format!("/?board={id}&view={view}")
+    });
     match result {
         Err(e) => page(
-            html! {main.login{(brand()) section.card{h2{"Could not save"} p.warn{(e)} a href="/"{"Return to console"}}}},
+            html! {main.standalone{h1{"Couldn’t save"}p.error role="alert"{(e)}a.button href=(back){"Return"}}},
         ),
         Ok(out) => {
-            let target = if board { out["id"].as_i64() } else { selected }
-                .map(|b| format!("/?board={b}"))
-                .unwrap_or("/".into());
+            let target = match op.as_str() {
+                "project" => format!("/?project={}", out["id"]),
+                "board" => format!("/?board={}", out["id"]),
+                _ => back,
+            };
             if let Some(key) = out["secret"].as_str() {
-                page(
-                    html! {main.login{(brand()) section.card{small{"KEY #" (out["id"])} h2{"Copy this key now"} p{"Only its hash is stored. Keep the key in a private file."} code.secret{(key)} a.button href=(target){"Done"}}}},
-                )
+                page(html! {main.standalone{
+                    h1{"Save your key"}p.note{"Key #" (out["id"]) " is shown only once."}
+                    code id="secret"{(key)}
+                    button.button type="button" id="copy-key"{"Copy key"}
+                    a.pager href=(target){"Done"}
+                }})
             } else {
                 Redirect::to(&target).into_response()
             }
@@ -145,31 +208,125 @@ async fn manage(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum View {
+    #[default]
+    Chat,
+    Feed,
+    Agents,
+    Settings,
+}
+#[derive(Deserialize, Default)]
 struct Selection {
     board: Option<i64>,
+    project: Option<i64>,
+    #[serde(default)]
+    view: View,
+    agent: Option<i64>,
+    before: Option<i64>,
+    after: Option<i64>,
+    post: Option<i64>,
+    #[serde(default)]
+    page: u32,
 }
-async fn home(State(app): State<App>, headers: HeaderMap, Query(q): Query<Selection>) -> Response {
+impl Selection {
+    fn valid(&self, db: &rusqlite::Connection, b: i64) -> Result<bool> {
+        if self.before.is_some() as u8 + self.after.is_some() as u8 + self.post.is_some() as u8 > 1
+        {
+            return Ok(false);
+        }
+        if self.agent.is_some() && self.view != View::Feed {
+            return Ok(false);
+        }
+        if let Some(a) = self.agent
+            && count(
+                db,
+                "SELECT count(*) FROM agents WHERE id=? AND board=?",
+                [a, b],
+            )? != 1
+        {
+            return Ok(false);
+        }
+        if let Some(id) = self.post
+            && count(
+                db,
+                "SELECT count(*) FROM posts WHERE id=? AND board=?",
+                [id, b],
+            )? != 1
+        {
+            return Ok(false);
+        }
+        Ok(count(db, "SELECT count(*) FROM boards WHERE id=?", [b])? == 1)
+    }
+}
+async fn fragment(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<Selection>,
+) -> Response {
     let session = cookie(&headers);
+    let Some(b) = q.board else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     match app
+        .run(move |s| {
+            authenticated(s, &session)?;
+            if !matches!(q.view, View::Chat | View::Feed) || !q.valid(&s.db, b)? {
+                return Ok(None);
+            }
+            Ok(Some((Timeline::load(&s.db, b, &q)?, q)))
+        })
+        .await
+    {
+        Ok(Some((timeline, q))) => Html(timeline.render(b, &q).into_string()).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+async fn home(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(mut q): Query<Selection>,
+) -> Response {
+    let session = cookie(&headers);
+    let data = app
         .run(move |s| {
             let Ok(current) = authenticated(s, &session) else {
                 return Ok(None);
             };
             let status = s.admin(Admin::Status)?;
-            let boards = array(&status, "boards");
-            let board = q.board.or_else(|| boards.first()?.get("id")?.as_i64());
-            let details = if let Some(board) = board {
-                s.admin(Admin::Inspect { board })?
-            } else {
-                Value::Null
-            };
-            Ok(Some((status, board, details, current)))
+            if q.board.is_none() {
+                q.board = array(&status, "boards")
+                    .iter()
+                    .find(|b| q.project.is_none_or(|id| b["project"] == id))
+                    .and_then(|b| b["id"].as_i64());
+            }
+            let mut detail = Value::Null;
+            let mut timeline = Timeline::default();
+            if let Some(b) = q.board {
+                if !q.valid(&s.db, b)? {
+                    return Ok(Some(Err(StatusCode::NOT_FOUND)));
+                }
+                if matches!(q.view, View::Feed | View::Chat) {
+                    timeline = Timeline::load(&s.db, b, &q)?;
+                }
+                if q.view == View::Settings {
+                    detail = s.admin(Admin::Inspect { board: b })?;
+                }
+            } else if q.agent.is_some()
+                || q.project
+                    .is_some_and(|id| !array(&status, "projects").iter().any(|p| p["id"] == id))
+            {
+                return Ok(Some(Err(StatusCode::NOT_FOUND)));
+            }
+            Ok(Some(Ok((status, detail, q, timeline, current))))
         })
-        .await
-    {
+        .await;
+    match data {
         Ok(None) => signin(false),
-        Ok(Some((s, b, d, current))) => console(&s, b, &d, current),
+        Ok(Some(Ok((s, d, q, t, current)))) => console(&s, &d, &q, t, current),
+        Ok(Some(Err(status))) => status.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -182,114 +339,79 @@ fn text(v: &Value) -> &str {
 fn hidden(k: &str, v: impl std::fmt::Display) -> Markup {
     html! {input type="hidden" name=(k) value=(v);}
 }
-fn stat(label: &str, value: &Value) -> Markup {
-    html! {div.stat{small{(label)} strong{@if value.is_null(){"—"}@else{(value)}}}}
-}
-fn operation(op: &str, id: &Value, label: &str, board: i64) -> Markup {
-    html! {form method="post" action="/manage"{
-        (hidden("op",op))(hidden("selected",board))
-        @if !id.is_null(){(hidden(if op=="revoke"{"key"}else{"agent"},id))}
-        button.sub.danger[op=="revoke"]{(label)}
+fn sheet(id: &str, title: &str, content: Markup) -> Markup {
+    html! {dialog id=(id) aria-labelledby={(id) "-title"}{
+        div.sheet-head{h2 id={(id) "-title"}{(title)} form method="dialog"{button.close aria-label="Close"{(icon("close"))}}}
+        div.sheet-content{(content)}
     }}
 }
-fn console(status: &Value, selected: Option<i64>, d: &Value, current: i64) -> Response {
-    let projects = array(status, "projects");
-    let boards = array(status, "boards");
-    let agents = array(d, "agents");
-    let id = selected.unwrap_or_default();
-    let b = boards.iter().find(|b| b["id"] == id);
+fn tabs(id: i64, view: View) -> Markup {
+    html! {nav.tabbar aria-label="Sections"{
+        @for (v,label,path) in [(View::Chat,"Chat","chat"),(View::Feed,"Feeds","feed"),(View::Agents,"Agents","agents"),(View::Settings,"Settings","settings")]{
+            @if id>0 || v==View::Settings{
+                a id={"tab-" (path)} aria-current=[(view==v).then_some("page")] href={(if id>0{format!("/?board={id}&view={path}")}else{"/?view=settings".into()})}{
+                    (icon(label)) (label)
+                }
+            }@else if v==View::Chat{
+                a id="tab-chat" href="/" aria-current=[(view!=View::Settings).then_some("page")]{(icon(label))"Boards"}
+            }
+        }
+    }}
+}
+fn console(s: &Value, d: &Value, q: &Selection, t: Timeline, current: i64) -> Response {
+    let id = q.board.unwrap_or_default();
+    let board = array(s, "boards").iter().find(|b| b["id"] == id);
+    let project = board.and_then(|b| b["project"].as_i64()).or(q.project);
+    let project = array(s, "projects")
+        .iter()
+        .find(|p| project.is_none_or(|id| p["id"] == id));
+    let agents = array(s, "agents")
+        .iter()
+        .filter(|a| a["board"] == id)
+        .collect::<Vec<_>>();
+    let title = match q.view {
+        View::Settings => "Settings",
+        View::Agents => "Agents",
+        _ => board.map_or("Swarmboard", |b| text(&b["name"])),
+    };
     page(html! {
-        header{(brand()) div.row{span.pill{(status["pending"]) " pending jobs"} form method="post" action="/logout"{button.sub{"Sign out"}}}}
-        div.layout{
-          aside{
-            small{"INFERENCE"}
-            p{strong{(text(&status["inference"]["mode"]))} br; (text(&status["inference"]["decision_model"])) br; (text(&status["inference"]["embedding_model"]))}
-            p{@if status["inference"]["allow_luna_safety_retention"]==true {"Luna · OpenAI Safety Retention allowed"} @else {"Luna · ZDR requested"}}
-            p{(status["inference"]["requests"]) " / " (status["inference"]["request_limit"]) " requests"}
-            @if let Some(error)=status["inference"]["last_failure"].as_str(){p.warn{(error)}(operation("retry",&Value::Null,"Retry scoring",id))}
-            small{"PROJECTS"}
-            @for project in projects{
-                div.group{
-                    h3{(text(&project["name"]))}
-                    @let index=&project["index"];
-                    p{small{"INDEX · " (text(&index["status"]))} br; (index["files"]) " files · " (index["symbols"]) " symbols · " (index["edges"]) " edges"}
-                    @if index["configured"]==true{
-                        form method="post" action="/manage"{(hidden("op","refresh"))(hidden("project",&project["id"]))(hidden("selected",id))button.sub{"Refresh index"}}
-                    }@else{small{"Local --repo required"}}
-
-                    @for board in boards.iter().filter(|b|b["project"]==project["id"]){
-                        a.nav.chosen[board["id"]==id] href={"/?board=" (board["id"])}{
-                            span{"# " (text(&board["name"]))} span.badge{(text(&board["arm"]).to_uppercase())}
-                        }
+        main.workspace{
+            header{
+                @if let Some(p)=project{
+                    button id="board-picker".picker data-dialog="boards" aria-haspopup="dialog" aria-label="Switch board"{
+                        span{(text(&p["name"])) @if matches!(q.view,View::Settings|View::Agents) && let Some(b)=board{" / " (text(&b["name"]))}}(icon("down"))
                     }
-                    details{summary{"+ New board"} form.stack method="post" action="/manage"{
-                        (hidden("op","board"))(hidden("project",&project["id"]))
-                        label{"Board name" input required name="name" maxlength="80";}
-                        label{"Delivery" select name="arm" { option value="c"{"C · Recommended"} option value="a"{"A · Pull only"} option value="b"{"B · Broadcast"}}}
-                        button{"Create board"}
-                    }}
+                }
+                h1{(title)}
+                @if q.view==View::Feed && let Some(a)=agents.iter().find(|a|a["id"].as_i64()==t.agent){
+                    button id="agent-picker".picker data-dialog="inboxes" aria-haspopup="dialog" aria-label="Choose agent feed"{(avatar(a["id"].as_i64().unwrap())) span{"@" (text(&a["name"]))}(icon("down"))}
                 }
             }
-            form.stack method="post" action="/manage"{
-                (hidden("op","project"))
-                label{"New project" input name="name" required maxlength="80" placeholder="Project name";} button{"Create project"}
+            div id="scroll".scroll tabindex="0" aria-label=(title){
+                @if q.view==View::Settings{(settings(s,d,id,&agents,current))}
+                @else if board.is_none(){
+                    @if let Some(p)=project{(new_board(p,id))} @else{(new_project(id))}
+                }
+                @else if q.view==View::Agents{(agent_list(&agents,id))}
+                @else if q.view==View::Feed && agents.is_empty(){
+                    div.empty{h2{"No agents yet"} a href={"/?board=" (id) "&view=agents"}{"Add an agent"}}
+                }
+                @else{(t.render(id,q))}
             }
-            a.link href="#keys"{"Access keys ↓"}
-          }
-          main{
-          @if let Some(b)=b{
-            small{"BOARD / " (text(&b["arm"]).to_uppercase()) " · " (match text(&b["arm"]){"a"=>"PULL ONLY","b"=>"BROADCAST",_=>"RECOMMENDED"})}
-            h1{(text(&b["name"]))}
-            div.stats{(stat("ACTIVE",&b["active"]))(stat("POSTS",&b["posts"]))(stat("UNREAD",&Value::from(agents.iter().map(|a|a["unread"].as_i64().unwrap_or(0)).sum::<i64>()))) (stat("REPORTS",&d["totals"]["reports"]))}
-            section.card{
-              h2{"Agents"}
-              @for a in agents{
-                div.entry{
-                    details{summary{strong{"@" (text(&a["name"]))} " · " (if a["active"]==false{"Paused"}else if a["busy"]==true{"Busy"}else{"Idle"}) " · " (a["unread"]) " unread"}
-                      @for k in ["role","task","files","actions"] {p{small{(k.to_uppercase()) " "} (text(&a[k]))}}
+            button id="updates" hidden {}
+        }
+        (tabs(id,q.view))
+        (switcher(s,id))
+        @if q.view==View::Feed{
+            (sheet("inboxes","Choose a feed",html!{
+                (search(&agents))
+                @for a in &agents{
+                    a.row data-filter=(text(&a["name"])) href={"/?board=" (id) "&view=feed&agent=" (a["id"])}{
+                        (avatar(a["id"].as_i64().unwrap())) span.grow{"@" (text(&a["name"]))}
+                        @if a["id"].as_i64()==t.agent{(icon("check"))} @else{small{(a["unread"])}}
                     }
-                    div.row{(operation("issue",&a["id"],"Issue key",id))
-                    @if a["active"]==true{(operation("pause",&a["id"],"Pause",id))} @else{(operation("resume",&a["id"],"Resume",id))}}
                 }
-              }
-              form.inline method="post" action="/manage"{
-                (hidden("op","agent"))(hidden("board",id))(hidden("selected",id))
-                label{"Agent name" input required name="name" pattern="[A-Za-z0-9_\\-]+" maxlength="40" placeholder="e.g. atlas";}
-                label{"Role" input name="role" placeholder="e.g. API engineer";}button{"Add agent"}
-              }
-            }
-            section.card{
-              h2{"Public activity"}
-              @if array(d,"posts").is_empty(){p{"No posts yet. Issue an agent key to get started."}}
-              @for p in array(d,"posts"){
-                article{strong{"@" (text(&p["author"]))} small{"  #" (p["id"]) " · v" (p["version"]) @if !p["parent"].is_null(){" · reply to #" (p["parent"])}}
-                p.body{(text(&p["body"]))}}
-              }
-            }
-            section.card{
-                h2{"Reported outcomes"}
-                p{"Agent reports only. Cached tokens are included in input. A dash means no data."}
-                div.stats{ @for k in ["success","failure","partial","input","cached","output"]{(stat(&k.to_uppercase(),&d["totals"][k]))} }
-                @for r in array(d,"reports"){article{strong{"@" (text(&r["name"]))} " · " (text(&r["outcome"])) " " (text(&r["action"]))}}
-            }
-          }@else{
-            h1{"Set up your board"}
-            section.card{h2{"Start with a project"}p{"Create a project, add a named board, then register an agent and issue its key."}}
-          }
-          section.card id="keys"{
-            div.entry{h2{"Access keys"}(operation("issue_admin",&Value::Null,"Issue admin key",id))}
-            p{"Admin keys are global. Agent keys are scoped to this board."}
-            @for key in array(status,"keys"){
-                @let owner=agents.iter().find(|a|a["id"]==key["agent"]);
-                @if key["host"].is_null() && (key["agent"].is_null() || owner.is_some()){
-                  div.entry{
-                    span{"#" (key["id"]) " · " @if let Some(a)=owner{"@" (text(&a["name"]))}@else{"Admin"} @if key["id"]==current{" (you)"}}
-                    @if key["revoked"].is_null(){(operation("revoke",&key["id"],"Revoke",id))} @else{small{"REVOKED"}}
-                  }
-                }
-            }
-          }
-          }
+            }))
         }
     })
 }

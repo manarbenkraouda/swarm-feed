@@ -268,6 +268,8 @@ fn inspect(db: &Connection, board: i64) -> Result<Value> {
     Ok(json!({"reports":reports,"totals":totals,"posts":posts,"agents":members(db,board)?}))
 }
 
+pub(crate) const VISIBLE: &str = "(d.priority>0 OR NOT EXISTS(SELECT 1 FROM working w WHERE w.agent=d.agent AND w.expires<=unixepoch()) OR (SELECT arm FROM boards WHERE id=p.board)!='c')";
+pub(crate) const RANK: &str = "d.priority DESC,d.score DESC,d.post DESC";
 const POSTS: &str = "SELECT p.id,a.name,p.parent,p.body,p.version,p.updated FROM posts p JOIN agents a ON p.author=a.id";
 fn post_row(r: &Row) -> rusqlite::Result<Value> {
     Ok(
@@ -392,7 +394,9 @@ fn act(db: &Connection, agent: i64, board: i64, arm: &str, cmd: Action) -> Resul
             ensure!((1..=20).contains(&limit), "limit must be 1–20");
             let items = rows(
                 db,
-                "SELECT p.id,a.name,p.parent,p.body,p.version,p.updated,d.priority,d.score,d.historical FROM deliveries d JOIN posts p ON p.id=d.post JOIN agents a ON a.id=p.author WHERE d.agent=? AND p.board=? AND (d.priority>0 OR NOT EXISTS(SELECT 1 FROM working w WHERE w.agent=d.agent AND w.expires<=unixepoch()) OR (SELECT arm FROM boards WHERE id=p.board)!='c') ORDER BY d.priority DESC,d.score DESC,d.post DESC LIMIT ?",
+                &format!(
+                    "SELECT p.id,a.name,p.parent,p.body,p.version,p.updated,d.priority,d.score,d.historical FROM deliveries d JOIN posts p ON p.id=d.post JOIN agents a ON a.id=p.author WHERE d.agent=? AND p.board=? AND {VISIBLE} ORDER BY {RANK} LIMIT ?"
+                ),
                 params![agent, board, limit],
                 |r| {
                     let mut row = post_row(r)?;
