@@ -407,3 +407,125 @@ fn exhausted_budget_cannot_block_explicit_replies_or_mentions() {
     assert_eq!(peek(&mut s, 2).as_array().unwrap().len(), 2);
     assert_eq!(mock.count("decisions"), 0);
 }
+
+#[test]
+fn embedding_identity_policy_and_width_are_specific_to_requested_model() {
+    let mock = Mock::new();
+    let qwen = mock.engine();
+    let openai = Engine::mock(mock.addr, "openai/text-embedding-3-small", 100).unwrap();
+    let other = Engine::mock(mock.addr, "test/new", 100).unwrap();
+    assert_eq!(DEFAULT_EMBED, "qwen/qwen3-embedding-8b");
+    assert_eq!(
+        qwen.status()["embedding_provider"],
+        json!({"zdr":true,"max_price":{"prompt":"0.01"}})
+    );
+    assert!(openai.status()["embedding_provider"].is_null());
+    let probe = |engine: &Engine, alias: &str| {
+        mock.mode(&format!("alias:{alias}"));
+        engine.encode(&["vehicle".into(), "panel".into()])
+    };
+    for alias in [
+        DEFAULT_EMBED,
+        "Qwen/Qwen3-Embedding-8B",
+        "Qwen3-Embedding-8B",
+        "qwen3-embedding-8b",
+    ] {
+        let v = probe(&qwen, alias).unwrap();
+        assert_eq!((v[0].len(), v[1].len()), (4096, 4096));
+        assert_eq!((v[0][0], v[1][1]), (1., 1.));
+    }
+    for bad in [
+        "qwen/qwen3-embedding-4b",
+        "other/Qwen3-Embedding-8B",
+        "Qwen3-Embedding-8B-extra",
+        "text-embedding-3-small",
+        "openai/text-embedding-3-small",
+        "",
+    ] {
+        assert!(probe(&qwen, bad).is_err(), "{bad}");
+    }
+    mock.mode("short_qwen");
+    assert!(
+        qwen.encode(&["probe".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("4096")
+    );
+    for alias in ["openai/text-embedding-3-small", "text-embedding-3-small"] {
+        assert_eq!(probe(&openai, alias).unwrap()[0].len(), 1536);
+    }
+    assert!(probe(&openai, "qwen3-embedding-8b").is_err());
+    assert!(probe(&other, "new").is_err());
+    assert!(probe(&other, "test/new").is_ok());
+    mock.verify();
+}
+
+#[test]
+fn openai_to_qwen_restart_separates_vectors_and_requires_graph_refresh() {
+    let mock = Mock::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("switch.db");
+    let roots = [format!("1={}/fixtures/impact", env!("CARGO_MANIFEST_DIR"))];
+    let old = Arc::new(Engine::mock(mock.addr, "openai/text-embedding-3-small", 100).unwrap());
+    assert_eq!(
+        old.cache_id,
+        "mock:openai/text-embedding-3-small:descriptor-v1"
+    );
+    let mut store = Store::open(&db_path).unwrap();
+    store.configure(Some(old.clone()), &roots).unwrap();
+    store
+        .admin(Admin::Project {
+            name: "fixture".into(),
+        })
+        .unwrap();
+    board(&mut store, 1);
+    let db = Mutex::new(store);
+    assert_eq!(refresh(&db)["encoded"], 4);
+    let mut store = db.into_inner().unwrap();
+    snapshot(&mut store, 2, "paint");
+    let post = send(&mut store, 1, "seal");
+    drain(&mut store);
+    assert_eq!(
+        why(&mut store, 2, post)["evidence"]["dependency_distance"],
+        2
+    );
+    drop(store);
+
+    let mut store = Store::open(&db_path).unwrap();
+    let new = mock.engine();
+    store.configure(Some(new.clone()), &roots).unwrap();
+    let status = store.admin(Admin::Status).unwrap();
+    assert_eq!(status["projects"][0]["index"]["status"], "refresh required");
+    assert_eq!(status["projects"][0]["index"]["files"], 0);
+    assert!(store.action(2, Action::Explain { post }).is_err());
+    assert!(peek(&mut store, 2).as_array().unwrap().is_empty());
+    let before = mock.count("embeddings");
+    drain(&mut store);
+    assert_eq!(mock.count("embeddings"), before + 1);
+    assert!(why(&mut store, 2, post)["evidence"]["dependency_distance"].is_null());
+    for (model, width) in [(&old.cache_id, 1536), (&new.cache_id, 4096)] {
+        let cached = rows(
+            &store.db,
+            "SELECT vector FROM embeddings WHERE model=?",
+            [model],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap();
+        assert_eq!(cached.len(), 2);
+        for bytes in cached {
+            assert_eq!(postcard::from_bytes::<Vector>(&bytes).unwrap().len(), width);
+        }
+    }
+    let db = Mutex::new(store);
+    let stats = refresh(&db);
+    assert_eq!(stats["encoded"], 4);
+    assert_eq!(stats["reused"], 0);
+    assert_eq!(stats["model"], new.cache_id);
+    let mut store = db.into_inner().unwrap();
+    drain(&mut store);
+    let decision = why(&mut store, 2, post);
+    assert_eq!(decision["evidence"]["dependency_distance"], 2);
+    assert_eq!(decision["embedding_model"], DEFAULT_EMBED);
+    assert_eq!(decision["decision_model"], "typesafe/jev-1.14");
+    mock.verify();
+}

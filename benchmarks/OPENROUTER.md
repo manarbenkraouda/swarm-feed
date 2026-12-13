@@ -1,8 +1,8 @@
 # Jev integration verification
 
-## Independent live QA reported by the coordinator
+## Historical live QA with OpenAI embeddings and Jev
 
-On 2026-12-13 the coordinator ran a live OpenRouter probe and daemon checks with synthetic data. The implementation chat did not access the provider key or run live inference.
+On 2026-12-13 the coordinator ran a live OpenRouter probe and daemon checks with synthetic data using `openai/text-embedding-3-small` and `typesafe/jev-1.14`. All live numbers below predate the change to Qwen. The implementation chat did not access the provider key or run live inference.
 
 * The embedding response used the alias `text-embedding-3-small` and returned 1,536 dimensions. Jev responded as `typesafe/jev-1.14-20261014`.
 * A synthetic project with eight files persisted its vectors and graph across restart. The previous database migrated. Only the reader two reverse dependency hops from a changed function received the signal, with probability 0.65.
@@ -14,6 +14,6 @@ This is one synthetic live scenario. Broad retention, actual task outcomes, mode
 
 ## Local verification with a strict HTTP mock
 
-The integration suite checks endpoint paths, the fixed test authorization header, model IDs, typed questions and answer handling. Its fixture returns scripted 1,536-dimensional vectors in reverse index order and controlled decision probabilities. The vehicle/automobile case verifies vector transport and subsequent eligibility. Only the live probe above provides evidence about real model behavior.
+The integration suite checks endpoint paths, the fixed test authorization header, model IDs, typed questions and answer handling. Its fixture returns scripted 4,096-dimensional Qwen vectors and 1,536-dimensional OpenAI vectors in reverse index order, with controlled decision probabilities. It checks Qwen-only ZDR and price parameters, recognized response aliases, rejection of mismatched names and widths, and cache and graph separation across a model change. The vehicle/automobile case verifies vector transport and subsequent eligibility. No live Qwen request was made. Provider availability, actual pricing, retention enforcement and retrieval quality remain unverified for Qwen.
 
 The included Rust fixture exercises actual parsing, two-hop traversal, project isolation, refresh, changed and deleted files, restart and zero-request unchanged refresh. Other tests cover context changes before a boundary, response aliases, malformed answers, provider failures, budgets, migration, CLI restart, SSE privacy, duplicate streams and 128 concurrent authenticated readers. Mock probabilities and mock token fields are test data. They cannot establish production quality or cost.

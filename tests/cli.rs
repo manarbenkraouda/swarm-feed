@@ -21,22 +21,33 @@ fn command(path: &Path) -> Command {
         .env_remove("SWARMBOARD_KEY")
         .env_remove("SWARMBOARD_DB")
         .env_remove("SWARMBOARD_URL")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OPENROUTER_API_KEY_FILE")
+        .env_remove("OPENROUTER_EMBEDDING_MODEL")
+        .env_remove("OPENROUTER_DECISION_MODEL")
         .env("NO_PROXY", "127.0.0.1");
     cmd
 }
 fn start(path: &Path) -> (Daemon, String) {
+    start_with(path, None, &[])
+}
+fn start_with(path: &Path, model_env: Option<&str>, args: &[&str]) -> (Daemon, String) {
+    let mut cmd = command(path);
+    if let Some(model) = model_env {
+        cmd.env("OPENROUTER_EMBEDDING_MODEL", model);
+    }
     let mut daemon = Daemon(
-        command(path)
-            .args([
-                "serve",
-                "--mock-openrouter",
-                &common::shared().addr.to_string(),
-                "--bind",
-                "127.0.0.1:0",
-            ])
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
+        cmd.args([
+            "serve",
+            "--mock-openrouter",
+            &common::shared().addr.to_string(),
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .args(args)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
     );
     let mut line = String::new();
     BufReader::new(daemon.0.stderr.take().unwrap())
@@ -47,6 +58,30 @@ fn start(path: &Path) -> (Daemon, String) {
         .strip_prefix("Swarmboard listening on ")
         .expect("server start");
     (daemon, format!("http://{addr}"))
+}
+#[test]
+fn cli_embedding_default_and_operator_override_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    assert!(command(path).arg("init").output().unwrap().status.success());
+    let qwen = "qwen/qwen3-embedding-8b";
+    let openai = "openai/text-embedding-3-small";
+    for (env, args, expected) in [
+        (None, &[][..], qwen),
+        (Some(openai), &[][..], openai),
+        (Some(qwen), &["--embedding-model", openai][..], openai),
+    ] {
+        let (_daemon, url) = start_with(path, env, args);
+        let status = run(path, &url, "admin.key", &["admin", "status"]);
+        let inference = &status["inference"];
+        assert_eq!(inference["mode"], "mock");
+        assert_eq!(inference["decision_model"], "typesafe/jev-1.14");
+        assert_eq!(inference["embedding_model"], expected);
+        assert_eq!(
+            inference["embedding_provider"].is_object(),
+            expected == qwen
+        );
+    }
 }
 fn run(path: &Path, url: &str, key: &str, args: &[&str]) -> Value {
     let out = command(path)

@@ -112,19 +112,26 @@ async fn handler(
             Json(json!({"error":"bad request"})),
         )
     };
-    if h.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer swarmboard-test-only")
-        || v.as_object().unwrap().len() != 3
-    {
+    if h.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer swarmboard-test-only") {
         return reject();
     }
     if uri.path() == "/api/v1/embeddings" {
         let Some(texts) = v["input"].as_array() else {
             return reject();
         };
-        if texts.is_empty()
+        let qwen = v["model"] == "qwen/qwen3-embedding-8b";
+        if qwen {
+            if v["provider"] != json!({"zdr":true,"max_price":{"prompt":"0.01"}}) {
+                return reject();
+            }
+        } else if v.get("provider").is_some() {
+            return reject();
+        }
+        if v.as_object().unwrap().len() != if qwen { 4 } else { 3 }
+            || texts.is_empty()
             || texts.len() > 16
             || v["encoding_format"] != "float"
-            || !(v["model"] == DEFAULT_EMBED || v["model"] == "test/new")
+            || !(qwen || v["model"] == "openai/text-embedding-3-small" || v["model"] == "test/new")
             || texts
                 .iter()
                 .any(|t| !t.is_string() || t.as_str().unwrap().len() > 4096)
@@ -133,7 +140,14 @@ async fn handler(
         }
         let mut data = vec![];
         for (i, t) in texts.iter().enumerate() {
-            let mut vec = vec![0f32; 1536];
+            let mut vec = vec![
+                0f32;
+                if qwen && mode != "short_qwen" {
+                    4096
+                } else {
+                    1536
+                }
+            ];
             let text = t.as_str().unwrap();
             let index = if text.contains("automobile") || text.contains("vehicle") {
                 0
@@ -146,9 +160,13 @@ async fn handler(
             data.push(json!({"index":i,"object":"embedding","embedding":vec}));
         }
         data.reverse();
-        let name = if mode == "wrong_embed" {
+        let name = if let Some(alias) = mode.strip_prefix("alias:") {
+            alias
+        } else if mode == "wrong_embed" {
             "unrelated/model"
-        } else if v["model"] == DEFAULT_EMBED {
+        } else if qwen {
+            "Qwen/Qwen3-Embedding-8B"
+        } else if v["model"] == "openai/text-embedding-3-small" {
             "text-embedding-3-small"
         } else {
             "test/new"
@@ -161,7 +179,8 @@ async fn handler(
     let Some(q) = v["questions"].as_object() else {
         return reject();
     };
-    if q.is_empty()
+    if v.as_object().unwrap().len() != 3
+        || q.is_empty()
         || q.len() > BATCH
         || v["model"] != JEV
         || v["state"].as_object().map(|m| m.len()) != Some(q.len())

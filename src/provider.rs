@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 pub const JEV: &str = "typesafe/jev-1.14";
-pub const DEFAULT_EMBED: &str = "openai/text-embedding-3-small";
+pub const DEFAULT_EMBED: &str = "qwen/qwen3-embedding-8b";
+const OPENAI_SMALL: &str = "openai/text-embedding-3-small";
+const QWEN_WIDTH: usize = 4096;
 pub const BATCH: usize = 8;
 pub type Vector = Vec<f32>;
 pub fn cosine(a: &[f32], b: &[f32]) -> Result<f64> {
@@ -76,6 +78,23 @@ fn credential(file: Option<&Path>) -> Result<String> {
     Ok(key.into())
 }
 impl Engine {
+    // OpenRouter's embeddings schema expresses max_price in decimal strings
+    // denominated in USD per million prompt tokens.
+    fn embedding_provider(&self) -> Option<Value> {
+        (self.embedding == DEFAULT_EMBED).then(|| json!({"zdr":true,"max_price":{"prompt":"0.01"}}))
+    }
+
+    fn matches_embedding(&self, reported: &str) -> bool {
+        match self.embedding.as_str() {
+            DEFAULT_EMBED => {
+                reported.eq_ignore_ascii_case(DEFAULT_EMBED)
+                    || reported.eq_ignore_ascii_case("qwen3-embedding-8b")
+            }
+            OPENAI_SMALL => matches!(reported, OPENAI_SMALL | "text-embedding-3-small"),
+            other => reported == other,
+        }
+    }
+
     pub fn production(file: Option<&Path>, embedding: &str, limit: u64) -> Result<Self> {
         Self::new(
             "https://openrouter.ai".into(),
@@ -106,6 +125,11 @@ impl Engine {
                     .all(|c| c.is_ascii_alphanumeric() || b"/-._:".contains(&c)),
             "invalid embedding model or request limit"
         );
+        let embedding = if embedding.eq_ignore_ascii_case(DEFAULT_EMBED) {
+            DEFAULT_EMBED
+        } else {
+            embedding
+        };
         let cache_id = format!(
             "{}:{embedding}:descriptor-v1",
             if mock { "mock" } else { "openrouter" }
@@ -128,7 +152,18 @@ impl Engine {
     }
     pub fn status(&self) -> Value {
         let usage = self.usage_samples.load(Ordering::Relaxed);
-        json!({"mode":if self.mock{"mock"}else{"openrouter"},"decision_model":JEV,"embedding_model":self.embedding,"request_limit":self.limit,"requests":self.requests.load(Ordering::Relaxed),"embedding_inputs":self.inputs.load(Ordering::Relaxed),"questions":self.questions.load(Ordering::Relaxed),"usage_samples":usage,"reported_tokens":(usage!=0).then(||self.tokens.load(Ordering::Relaxed))})
+        json!({
+            "mode":if self.mock{"mock"}else{"openrouter"},
+            "decision_model":JEV,
+            "embedding_model":self.embedding,
+            "embedding_provider":self.embedding_provider(),
+            "request_limit":self.limit,
+            "requests":self.requests.load(Ordering::Relaxed),
+            "embedding_inputs":self.inputs.load(Ordering::Relaxed),
+            "questions":self.questions.load(Ordering::Relaxed),
+            "usage_samples":usage,
+            "reported_tokens":(usage!=0).then(||self.tokens.load(Ordering::Relaxed))
+        })
     }
     fn post(&self, path: &str, payload: Value) -> Result<Value> {
         let client = self.client.get_or_init(|| {
@@ -177,13 +212,16 @@ impl Engine {
         let mut output = vec![];
         for block in texts.chunks(16) {
             self.inputs.fetch_add(block.len() as u64, Ordering::Relaxed);
-            let v = self.post(
-                "/api/v1/embeddings",
-                json!({"model":self.embedding,"input":block,"encoding_format":"float"}),
-            )?;
+            let mut payload =
+                json!({"model":self.embedding,"input":block,"encoding_format":"float"});
+            if let Some(provider) = self.embedding_provider() {
+                payload["provider"] = provider;
+            }
+            let v = self.post("/api/v1/embeddings", payload)?;
             ensure!(
-                v["model"] == self.embedding
-                    || (self.embedding == DEFAULT_EMBED && v["model"] == "text-embedding-3-small"),
+                v["model"]
+                    .as_str()
+                    .is_some_and(|id| self.matches_embedding(id)),
                 "embedding response model mismatch"
             );
             let data = v["data"].as_array().context("missing embeddings")?;
@@ -197,6 +235,10 @@ impl Engine {
                 );
                 let mut vector: Vector = serde_json::from_value(item["embedding"].clone())
                     .map_err(|_| anyhow::anyhow!("invalid embedding"))?;
+                ensure!(
+                    self.embedding != DEFAULT_EMBED || vector.len() == QWEN_WIDTH,
+                    "expected 4096-dimensional Qwen embedding"
+                );
                 let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
                 ensure!(
                     vector.len() <= 16384 && norm.is_finite() && norm > 0.,
